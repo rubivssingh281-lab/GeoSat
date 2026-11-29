@@ -38,10 +38,12 @@ OPTICAL_MODEL = SAVE_DIR / "optical_encoder.pth"
 EMBEDDING_CACHE_PATH = SAVE_DIR / "optical_embeddings.pt"
 EMBEDDING_FILES_LIST = SAVE_DIR / "optical_files.txt"
 CACHE_METADATA_PATH = SAVE_DIR / "optical_cache.json"
+EVALUATION_REPORT_PATH = SAVE_DIR / "evaluation_report.json"
 
 EMBEDDING_DIM = 256
 DEFAULT_TOP_K = 6
 MAX_TOP_K = 100
+MAX_BATCH_QUERIES = 50
 DEFAULT_LIMIT = 2000
 VALID_IMAGE_EXTENSIONS = frozenset({
     ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff",
@@ -79,6 +81,8 @@ QUERY_METRICS: dict[str, Any] = {
     "successful_queries": 0,
     "failed_queries": 0,
     "rate_limited_queries": 0,
+    "batch_queries": 0,
+    "batch_items_processed": 0,
     "recent_latency_ms": deque(maxlen=50),
 }
 
@@ -248,6 +252,7 @@ def _record_query_result(
     success: bool,
     latency_ms: float | None = None,
     rate_limited: bool = False,
+    batch_count: int = 1,
 ) -> None:
     with _METRICS_LOCK:
         QUERY_METRICS["total_queries"] += 1
@@ -256,6 +261,9 @@ def _record_query_result(
             QUERY_METRICS["failed_queries"] += 1
         elif success:
             QUERY_METRICS["successful_queries"] += 1
+            if batch_count > 1:
+                QUERY_METRICS["batch_queries"] += 1
+                QUERY_METRICS["batch_items_processed"] += batch_count
             if latency_ms is not None:
                 QUERY_METRICS["recent_latency_ms"].append(latency_ms)
         else:
@@ -269,12 +277,16 @@ def metrics_snapshot() -> dict[str, Any]:
         successful = QUERY_METRICS["successful_queries"]
         failed = QUERY_METRICS["failed_queries"]
         rate_limited = QUERY_METRICS["rate_limited_queries"]
+        batch_queries = QUERY_METRICS["batch_queries"]
+        batch_items = QUERY_METRICS["batch_items_processed"]
 
     return {
         "total_queries": total,
         "successful_queries": successful,
         "failed_queries": failed,
         "rate_limited_queries": rate_limited,
+        "batch_queries": batch_queries,
+        "batch_items_processed": batch_items,
         "average_latency_ms": round(sum(latencies) / len(latencies), 2) if latencies else None,
         "last_latency_ms": latencies[-1] if latencies else None,
     }
@@ -302,6 +314,34 @@ def _parse_int(value: Any, name: str, min_value: int | None = None, max_value: i
 
     if isinstance(value, float) and not value.is_integer():
         raise ValueError(f"{name} must be an integer.")
+    if min_value is not None and parsed < min_value:
+        if max_value is not None:
+            raise ValueError(f"{name} must be between {min_value} and {max_value}.")
+        raise ValueError(f"{name} must be at least {min_value}.")
+    if max_value is not None and parsed > max_value:
+        if min_value is not None:
+            raise ValueError(f"{name} must be between {min_value} and {max_value}.")
+        raise ValueError(f"{name} must be at most {max_value}.")
+    return parsed
+
+
+def _parse_float(
+    value: Any,
+    name: str,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a float.")
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            raise ValueError(f"{name} must be a float.")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a float.") from exc
+
     if min_value is not None and parsed < min_value:
         if max_value is not None:
             raise ValueError(f"{name} must be between {min_value} and {max_value}.")
@@ -709,6 +749,7 @@ def retrieve_matches(
     k: int = DEFAULT_TOP_K,
     limit: int | None = DEFAULT_LIMIT,
     refresh_cache: bool = False,
+    min_score: float | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     k = _parse_int(k, "k", min_value=1, max_value=MAX_TOP_K)
     limit = _parse_limit(limit)
@@ -750,16 +791,145 @@ def retrieve_matches(
 
     results = []
     for rank, (score, idx) in enumerate(zip(top_scores.tolist(), top_indices.tolist()), start=1):
+        score_val = float(score)
+        if min_score is not None and score_val < min_score:
+            continue
         filename = indexed_files[idx]
         results.append({
             "rank": rank,
             "filename": filename,
-            "score": round(float(score), 6),
-            "match_percent": score_to_percent(score),
+            "score": round(score_val, 6),
+            "match_percent": score_to_percent(score_val),
             "image_url": f"/api/image/optical/{filename}",
         })
 
     return query_name, results
+
+
+def retrieve_matches_batch(
+    query_files: list[str],
+    k: int = DEFAULT_TOP_K,
+    limit: int | None = DEFAULT_LIMIT,
+    refresh_cache: bool = False,
+    min_score: float | None = None,
+) -> list[dict[str, Any]]:
+    """Execute parallel batch cross-modal retrieval across multiple query images."""
+    if not query_files:
+        raise ValueError("queries must contain at least one query filename.")
+    if len(query_files) > MAX_BATCH_QUERIES:
+        raise ValueError(f"Batch queries exceed maximum limit of {MAX_BATCH_QUERIES}.")
+
+    k = _parse_int(k, "k", min_value=1, max_value=MAX_TOP_K)
+    limit = _parse_limit(limit)
+
+    sar_dir, optical_dir = get_data_dirs()
+    if sar_dir is None or optical_dir is None:
+        raise FileNotFoundError(
+            "Dataset not found. Add data/SAR + data/Optical or data/Paired_SAR_Optical_images."
+        )
+
+    optical_files = list_images(optical_dir)
+    if not optical_files:
+        raise RuntimeError(f"No optical images found in {optical_dir}")
+
+    sar_encoder, optical_encoder = load_models()
+
+    indexed_files, optical_embeddings = build_optical_database(
+        optical_encoder,
+        optical_dir,
+        optical_files,
+        limit=limit,
+        refresh_cache=refresh_cache,
+    )
+
+    query_tensors = []
+    valid_names = []
+    for q_file in query_files:
+        if not isinstance(q_file, str) or not q_file.strip():
+            raise ValueError(f"Invalid query filename: '{q_file}'.")
+        clean_name = q_file.strip()
+        image_path = resolve_safe_image_path(sar_dir, clean_name)
+        if image_path is None:
+            raise FileNotFoundError(f"Query image not found: {clean_name}")
+
+        try:
+            with Image.open(image_path) as img:
+                query_tensors.append(TRANSFORM_SAR(img.convert("L")))
+                valid_names.append(clean_name)
+        except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
+            raise ValueError(f"Query image '{clean_name}' could not be decoded.") from exc
+
+    batch_sar = torch.stack(query_tensors).to(DEVICE)
+    with torch.inference_mode():
+        sar_embeddings = F.normalize(sar_encoder(batch_sar).to(dtype=torch.float32), dim=1)
+        sim_matrix = torch.matmul(
+            sar_embeddings,
+            optical_embeddings.to(device=DEVICE, dtype=sar_embeddings.dtype).T,
+        )
+        top_k = min(k, len(indexed_files))
+        top_scores, top_indices = torch.topk(sim_matrix, top_k, dim=1)
+
+    batch_output = []
+    for row_idx, q_name in enumerate(valid_names):
+        scores = top_scores[row_idx].tolist()
+        indices = top_indices[row_idx].tolist()
+
+        row_results = []
+        for rank, (score, idx) in enumerate(zip(scores, indices), start=1):
+            score_val = float(score)
+            if min_score is not None and score_val < min_score:
+                continue
+            filename = indexed_files[idx]
+            row_results.append({
+                "rank": rank,
+                "filename": filename,
+                "score": round(score_val, 6),
+                "match_percent": score_to_percent(score_val),
+                "image_url": f"/api/image/optical/{filename}",
+            })
+
+        batch_output.append({
+            "query": q_name,
+            "count": len(row_results),
+            "results": row_results,
+        })
+
+    return batch_output
+
+
+def warmup_models_and_cache() -> dict[str, Any]:
+    """Pre-load encoders and optical embedding cache to eliminate cold-start latency."""
+    started_at = time.perf_counter()
+    sar_encoder, optical_encoder = load_models()
+    sar_dir, optical_dir = get_data_dirs()
+
+    cached_count = 0
+    if optical_dir is not None:
+        optical_files = list_images(optical_dir)
+        if optical_files:
+            indexed_files, _ = build_optical_database(
+                optical_encoder,
+                optical_dir,
+                optical_files,
+                limit=DEFAULT_LIMIT,
+            )
+            cached_count = len(indexed_files)
+
+    # 1-sample warmup inference pass
+    with torch.inference_mode():
+        dummy_input = torch.zeros((1, 3, 224, 224), device=DEVICE)
+        _ = sar_encoder(dummy_input)
+        _ = optical_encoder(dummy_input)
+
+    elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+    logger.info("Server warmup completed in %.2f ms (%d cached images)", elapsed_ms, cached_count)
+    return {
+        "status": "warm",
+        "device": DEVICE.type,
+        "elapsed_ms": elapsed_ms,
+        "cached_images": cached_count,
+        "models_ready": True,
+    }
 
 
 @app.route("/api/health", methods=["GET"])
@@ -785,6 +955,14 @@ def status():
     optical_files = list_images(optical_dir)
     cache_in_memory = _is_memory_cache_loaded()
 
+    eval_benchmark = None
+    if EVALUATION_REPORT_PATH.exists():
+        try:
+            report_data = json.loads(EVALUATION_REPORT_PATH.read_text(encoding="utf-8"))
+            eval_benchmark = report_data.get("mean_bidirectional")
+        except Exception:
+            eval_benchmark = None
+
     return jsonify({
         "device": DEVICE.type,
         "dataset_found": sar_dir is not None and optical_dir is not None,
@@ -802,7 +980,20 @@ def status():
         "framework": "PyTorch",
         "rate_limit_per_minute": RATE_LIMITER.requests_per_minute,
         "rate_limited_queries": QUERY_METRICS["rate_limited_queries"],
+        "batch_retrieval_supported": True,
+        "max_batch_queries": MAX_BATCH_QUERIES,
+        "evaluation_benchmark": eval_benchmark,
     })
+
+
+@app.route("/api/cache/warmup", methods=["GET", "POST"])
+def cache_warmup():
+    try:
+        result = warmup_models_and_cache()
+        return jsonify(result)
+    except Exception as exc:
+        logger.exception("Cache warmup failed")
+        return problem_response(500, "Internal Server Error", str(exc))
 
 
 @app.route("/api/images/<kind>", methods=["GET"])
@@ -896,6 +1087,12 @@ def retrieve():
         k = _parse_int(payload.get("k", DEFAULT_TOP_K), "k", min_value=1, max_value=MAX_TOP_K)
         limit = _parse_limit(payload.get("limit", DEFAULT_LIMIT))
         refresh_cache = _parse_bool(payload.get("refresh_cache", False), "refresh_cache")
+        min_score_val = payload.get("min_score")
+        min_score = (
+            _parse_float(min_score_val, "min_score", min_value=-1.0, max_value=1.0)
+            if min_score_val is not None
+            else None
+        )
     except (TypeError, ValueError) as exc:
         return problem_response(400, "Bad Request", str(exc))
 
@@ -907,6 +1104,7 @@ def retrieve():
             k=k,
             limit=limit,
             refresh_cache=refresh_cache,
+            min_score=min_score,
         )
     except (TypeError, ValueError) as exc:
         _record_query_result(success=False)
@@ -930,6 +1128,78 @@ def retrieve():
         "query": query_name,
         "count": len(results),
         "results": results,
+        "database_connected": True,
+        "latency_ms": latency_ms,
+    })
+
+
+@app.route("/api/retrieve/batch", methods=["POST", "OPTIONS"])
+def retrieve_batch():
+    if request.method == "OPTIONS":
+        return jsonify({"status": "ok"})
+
+    allowed, retry_after = RATE_LIMITER.is_allowed()
+    if not allowed:
+        _record_query_result(success=False, rate_limited=True)
+        resp = problem_response(
+            429,
+            "Too Many Requests",
+            "Too many requests. Please slow down.",
+            retry_after=retry_after,
+        )
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+
+    try:
+        if not request.is_json:
+            raise ValueError("Request body must be JSON.")
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            raise ValueError("Request JSON body must be an object.")
+
+        queries = payload.get("queries")
+        if not isinstance(queries, list) or not queries:
+            raise ValueError("queries must be a non-empty list of query image filenames.")
+
+        k = _parse_int(payload.get("k", DEFAULT_TOP_K), "k", min_value=1, max_value=MAX_TOP_K)
+        limit = _parse_limit(payload.get("limit", DEFAULT_LIMIT))
+        refresh_cache = _parse_bool(payload.get("refresh_cache", False), "refresh_cache")
+
+        min_score_val = payload.get("min_score")
+        min_score = (
+            _parse_float(min_score_val, "min_score", min_value=-1.0, max_value=1.0)
+            if min_score_val is not None
+            else None
+        )
+    except (TypeError, ValueError) as exc:
+        return problem_response(400, "Bad Request", str(exc))
+
+    started_at = time.perf_counter()
+    try:
+        batch_results = retrieve_matches_batch(
+            query_files=queries,
+            k=k,
+            limit=limit,
+            refresh_cache=refresh_cache,
+            min_score=min_score,
+        )
+    except (TypeError, ValueError) as exc:
+        _record_query_result(success=False)
+        return problem_response(400, "Bad Request", str(exc))
+    except FileNotFoundError as exc:
+        _record_query_result(success=False)
+        return problem_response(404, "Not Found", str(exc))
+    except Exception as exc:
+        _record_query_result(success=False)
+        logger.exception("Batch retrieval failed")
+        return problem_response(500, "Internal Server Error", str(exc))
+
+    latency_ms = round((time.perf_counter() - started_at) * 1000, 2)
+    _record_query_result(success=True, latency_ms=latency_ms, batch_count=len(queries))
+
+    return jsonify({
+        "total_queries": len(batch_results),
+        "results": batch_results,
         "database_connected": True,
         "latency_ms": latency_ms,
     })
