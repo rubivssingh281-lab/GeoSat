@@ -1,18 +1,21 @@
 import argparse
+import json
 import os
+import random
+import time
 from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
+from torch.utils.data import DataLoader, Dataset
+from torchvision import models, transforms
 from tqdm import tqdm
-from torch.utils.data import Dataset, DataLoader
-from torchvision import transforms, models
 
 PROJECT_DIR = Path(__file__).resolve().parent
-DATA_DIR = PROJECT_DIR / 'data'
-SAVE_DIR = PROJECT_DIR / 'saved_model'
+DATA_DIR = PROJECT_DIR / "data"
+SAVE_DIR = PROJECT_DIR / "saved_model"
 
 
 def get_device() -> torch.device:
@@ -31,7 +34,7 @@ def get_device() -> torch.device:
 
 DEVICE = get_device()
 
-USE_CPU_FALLBACK = DEVICE.type == 'cpu'
+USE_CPU_FALLBACK = DEVICE.type == "cpu"
 DEFAULT_EPOCHS = 10 if not USE_CPU_FALLBACK else 3
 BATCH_SIZE = 64 if not USE_CPU_FALLBACK else 32
 MAX_TRAIN_SAMPLES = None if not USE_CPU_FALLBACK else 2000
@@ -39,74 +42,107 @@ NUM_WORKERS = 4 if not USE_CPU_FALLBACK else 0
 PIN_MEMORY = not USE_CPU_FALLBACK
 
 
-def get_data_dirs():
-    sar_dir = DATA_DIR / 'SAR'
-    optical_dir = DATA_DIR / 'Optical'
-    paired_dir = DATA_DIR / 'Paired_SAR_Optical_images'
+def get_data_dirs() -> tuple[Path, Path]:
+    sar_dir = DATA_DIR / "SAR"
+    optical_dir = DATA_DIR / "Optical"
+    paired_dir = DATA_DIR / "Paired_SAR_Optical_images"
 
     if sar_dir.is_dir() and optical_dir.is_dir():
         return sar_dir, optical_dir
     if paired_dir.is_dir():
         return paired_dir, paired_dir
     raise FileNotFoundError(
-        'Dataset not found. Create data/SAR and data/Optical directories, '
-        'or use data/Paired_SAR_Optical_images.'
+        "Dataset not found. Create data/SAR and data/Optical directories, "
+        "or use data/Paired_SAR_Optical_images."
     )
 
 
 class SAROpticalDataset(Dataset):
-    def __init__(self, sar_dir, optical_dir):
-        self.sar_dir = sar_dir
-        self.optical_dir = optical_dir
+    """Paired SAR and Optical dataset with optional geometric augmentation."""
 
-        valid_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.webp', '.tif', '.tiff'}
-        sar_files = sorted(
-            p.name for p in Path(sar_dir).iterdir()
-            if p.is_file() and p.suffix.lower() in valid_extensions
-        )
-        optical_files = sorted(
-            p.name for p in Path(optical_dir).iterdir()
-            if p.is_file() and p.suffix.lower() in valid_extensions
-        )
+    def __init__(
+        self,
+        sar_dir: Path | str,
+        optical_dir: Path | str,
+        files: list[str] | None = None,
+        augment: bool = False,
+    ):
+        self.sar_dir = Path(sar_dir)
+        self.optical_dir = Path(optical_dir)
+        self.augment = augment
 
-        self.files = sorted(list(set(sar_files).intersection(optical_files)))
+        if files is not None:
+            self.files = sorted(files)
+        else:
+            valid_extensions = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+            sar_files = sorted(
+                p.name for p in self.sar_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in valid_extensions
+            )
+            optical_files = sorted(
+                p.name for p in self.optical_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in valid_extensions
+            )
+            self.files = sorted(list(set(sar_files).intersection(optical_files)))
 
         if len(self.files) == 0:
             raise RuntimeError(
-                f'No paired image files found in {sar_dir} and {optical_dir}.'
+                f"No paired image files found in {sar_dir} and {optical_dir}."
             )
 
-        self.transform_sar = transforms.Compose([
+        # Baseline transforms
+        norm_mean = [0.5, 0.5, 0.5]
+        norm_std = [0.5, 0.5, 0.5]
+
+        sar_base_transforms: list[transforms.Transform] = [
             transforms.Resize((224, 224)),
             transforms.Grayscale(num_output_channels=3),
-            transforms.ToTensor(),
-            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
-        ])
-
-        self.transform_optical = transforms.Compose([
+        ]
+        optical_base_transforms: list[transforms.Transform] = [
             transforms.Resize((224, 224)),
+        ]
+
+        if self.augment:
+            # Satellite earth imagery is invariant to horizontal and vertical reflections
+            sar_base_transforms.extend([
+                transforms.RandomHorizontalFlip(p=0.5),
+                transforms.RandomVerticalFlip(p=0.5),
+            ])
+            optical_base_transforms.extend([
+                transforms.RandomHorizontalFlip(p=0.5),
+                transforms.RandomVerticalFlip(p=0.5),
+            ])
+
+        sar_base_transforms.extend([
             transforms.ToTensor(),
-            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
+            transforms.Normalize(norm_mean, norm_std),
+        ])
+        optical_base_transforms.extend([
+            transforms.ToTensor(),
+            transforms.Normalize(norm_mean, norm_std),
         ])
 
-    def __len__(self):
+        self.transform_sar = transforms.Compose(sar_base_transforms)
+        self.transform_optical = transforms.Compose(optical_base_transforms)
+
+    def __len__(self) -> int:
         return len(self.files)
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, str]:
         filename = self.files[idx]
-        sar_path = os.path.join(self.sar_dir, filename)
-        optical_path = os.path.join(self.optical_dir, filename)
+        sar_path = self.sar_dir / filename
+        optical_path = self.optical_dir / filename
 
         with Image.open(sar_path) as img:
-            sar_img = self.transform_sar(img.convert('L'))
+            sar_img = self.transform_sar(img.convert("L"))
         with Image.open(optical_path) as img:
-            optical_img = self.transform_optical(img.convert('RGB'))
+            optical_img = self.transform_optical(img.convert("RGB"))
 
         return sar_img, optical_img, filename
 
 
 class Encoder(nn.Module):
-    def __init__(self, embedding_dim=256):
+    def __init__(self, embedding_dim: int = 256):
         super().__init__()
         try:
             base = models.resnet18(weights=None)
@@ -119,17 +155,21 @@ class Encoder(nn.Module):
         self.projector = nn.Sequential(
             nn.Linear(in_features, 512),
             nn.ReLU(),
-            nn.Linear(512, embedding_dim)
+            nn.Linear(512, embedding_dim),
         )
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.backbone(x)
         x = self.projector(x)
         x = F.normalize(x, dim=1)
         return x
 
 
-def contrastive_loss(sar_embed, optical_embed, temperature=0.07):
+def contrastive_loss(
+    sar_embed: torch.Tensor,
+    optical_embed: torch.Tensor,
+    temperature: float = 0.07,
+) -> torch.Tensor:
     logits = torch.matmul(sar_embed, optical_embed.T) / temperature
     labels = torch.arange(logits.size(0), device=logits.device)
     loss_sar_to_optical = F.cross_entropy(logits, labels)
@@ -137,84 +177,247 @@ def contrastive_loss(sar_embed, optical_embed, temperature=0.07):
     return (loss_sar_to_optical + loss_optical_to_sar) / 2
 
 
-def train(epochs=DEFAULT_EPOCHS, max_samples=MAX_TRAIN_SAMPLES, batch_size=BATCH_SIZE, lr=1e-4):
+def evaluate_validation(
+    sar_encoder: Encoder,
+    optical_encoder: Encoder,
+    val_loader: DataLoader,
+    temperature: float = 0.07,
+) -> dict[str, float]:
+    """Evaluate cross-modal loss and Recall@1 / Recall@5 on validation data."""
+    sar_encoder.eval()
+    optical_encoder.eval()
+
+    all_sar: list[torch.Tensor] = []
+    all_optical: list[torch.Tensor] = []
+
+    with torch.inference_mode():
+        for sar_imgs, optical_imgs, _ in val_loader:
+            sar_imgs = sar_imgs.to(DEVICE, non_blocking=PIN_MEMORY)
+            optical_imgs = optical_imgs.to(DEVICE, non_blocking=PIN_MEMORY)
+
+            sar_emb = sar_encoder(sar_imgs)
+            opt_emb = optical_encoder(optical_imgs)
+
+            all_sar.append(sar_emb)
+            all_optical.append(opt_emb)
+
+    if not all_sar:
+        return {"val_loss": 0.0, "val_recall_1": 0.0, "val_recall_5": 0.0}
+
+    sar_all = torch.cat(all_sar, dim=0)
+    opt_all = torch.cat(all_optical, dim=0)
+
+    val_loss = contrastive_loss(sar_all, opt_all, temperature=temperature).item()
+
+    # Similarity matrix: (N, N)
+    sims = torch.matmul(sar_all, opt_all.T)
+    num_samples = sims.size(0)
+    targets = torch.arange(num_samples, device=sims.device)
+
+    # Top-1 Recall
+    _, top1_preds = torch.topk(sims, k=1, dim=1)
+    recall_1 = float((top1_preds.squeeze(1) == targets).float().mean().item()) * 100.0
+
+    # Top-5 Recall
+    top_k_5 = min(5, num_samples)
+    _, top5_preds = torch.topk(sims, k=top_k_5, dim=1)
+    recall_5 = float((top5_preds == targets.unsqueeze(1)).any(dim=1).float().mean().item()) * 100.0
+
+    return {
+        "val_loss": round(val_loss, 4),
+        "val_recall_1": round(recall_1, 2),
+        "val_recall_5": round(recall_5, 2),
+    }
+
+
+def split_paired_files(
+    files: list[str],
+    val_split: float = 0.2,
+    seed: int = 42,
+) -> tuple[list[str], list[str]]:
+    """Deterministically split files into train and validation sets."""
+    if val_split <= 0.0 or len(files) < 4:
+        return list(files), []
+
+    rng = random.Random(seed)
+    shuffled = list(files)
+    rng.shuffle(shuffled)
+
+    val_count = max(1, int(len(shuffled) * val_split))
+    val_files = sorted(shuffled[:val_count])
+    train_files = sorted(shuffled[val_count:])
+    return train_files, val_files
+
+
+def train(
+    epochs: int = DEFAULT_EPOCHS,
+    max_samples: int | None = MAX_TRAIN_SAMPLES,
+    batch_size: int = BATCH_SIZE,
+    lr: float = 1e-4,
+    val_split: float = 0.2,
+    augment: bool = True,
+    seed: int = 42,
+) -> dict[str, float]:
     sar_dir, optical_dir = get_data_dirs()
     SAVE_DIR.mkdir(parents=True, exist_ok=True)
-    dataset = SAROpticalDataset(sar_dir, optical_dir)
 
-    if max_samples is not None and len(dataset) > max_samples:
-        dataset.files = dataset.files[:max_samples]
-        print(f'Using first {max_samples} paired images')
+    # Get master file list
+    master_dataset = SAROpticalDataset(sar_dir, optical_dir, augment=False)
+    available_files = master_dataset.files
 
-    print(f'Using device: {DEVICE}')
-    print(f'Dataset size: {len(dataset)} paired images')
-    print(f'Epochs: {epochs}, Batch size: {batch_size}, LR: {lr}')
+    if max_samples is not None and len(available_files) > max_samples:
+        available_files = available_files[:max_samples]
+        print(f"Subsetting to first {max_samples} paired images")
 
-    if DEVICE.type == 'cuda':
-        torch.backends.cudnn.benchmark = True
+    train_files, val_files = split_paired_files(available_files, val_split=val_split, seed=seed)
 
-    dataloader = DataLoader(
-        dataset,
-        batch_size=batch_size,
+    print(f"Using device: {DEVICE}")
+    print(f"Dataset: {len(available_files)} total ({len(train_files)} train, {len(val_files)} val)")
+    print(f"Epochs: {epochs}, Batch size: {batch_size}, LR: {lr}, Augment: {augment}")
+
+    train_dataset = SAROpticalDataset(sar_dir, optical_dir, files=train_files, augment=augment)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=min(batch_size, len(train_dataset)),
         shuffle=True,
         num_workers=NUM_WORKERS,
         pin_memory=PIN_MEMORY,
+        drop_last=len(train_dataset) > batch_size,
     )
+
+    val_loader: DataLoader | None = None
+    if val_files:
+        val_dataset = SAROpticalDataset(sar_dir, optical_dir, files=val_files, augment=False)
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=min(batch_size, len(val_dataset)),
+            shuffle=False,
+            num_workers=NUM_WORKERS,
+            pin_memory=PIN_MEMORY,
+        )
+
+    if DEVICE.type == "cuda":
+        torch.backends.cudnn.benchmark = True
 
     sar_encoder = Encoder().to(DEVICE)
     optical_encoder = Encoder().to(DEVICE)
 
-    optimizer = torch.optim.Adam(
-        list(sar_encoder.parameters()) + list(optical_encoder.parameters()),
-        lr=lr
-    )
+    params = list(sar_encoder.parameters()) + list(optical_encoder.parameters())
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
+
+    use_amp = DEVICE.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+
+    best_val_loss = float("inf")
+    best_metrics: dict[str, float] = {}
+    history: list[dict[str, float]] = []
 
     for epoch in range(epochs):
         sar_encoder.train()
         optical_encoder.train()
         total_loss = 0.0
 
-        for sar_imgs, optical_imgs, _ in tqdm(dataloader, desc=f'Epoch {epoch+1}/{epochs}'):
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}")
+        for sar_imgs, optical_imgs, _ in pbar:
             sar_imgs = sar_imgs.to(DEVICE, non_blocking=PIN_MEMORY)
             optical_imgs = optical_imgs.to(DEVICE, non_blocking=PIN_MEMORY)
 
-            sar_embed = sar_encoder(sar_imgs)
-            optical_embed = optical_encoder(optical_imgs)
-
-            loss = contrastive_loss(sar_embed, optical_embed)
             optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
+
+            with torch.amp.autocast(device_type=DEVICE.type, enabled=use_amp):
+                sar_embed = sar_encoder(sar_imgs)
+                optical_embed = optical_encoder(optical_imgs)
+                loss = contrastive_loss(sar_embed, optical_embed)
+
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
 
             total_loss += loss.item()
+            pbar.set_postfix({"train_loss": f"{loss.item():.4f}"})
 
-        avg_loss = total_loss / len(dataloader)
-        print(f'Epoch [{epoch+1}/{epochs}] Loss: {avg_loss:.4f}')
+        scheduler.step()
+        avg_train_loss = total_loss / max(1, len(train_loader))
 
-        torch.save(sar_encoder.state_dict(), SAVE_DIR / 'sar_encoder.pth')
-        torch.save(optical_encoder.state_dict(), SAVE_DIR / 'optical_encoder.pth')
+        epoch_record = {
+            "epoch": epoch + 1,
+            "train_loss": round(avg_train_loss, 4),
+            "lr": round(scheduler.get_last_lr()[0], 7),
+        }
 
-    print('Training completed.')
+        # Validation evaluation
+        if val_loader is not None:
+            val_metrics = evaluate_validation(sar_encoder, optical_encoder, val_loader)
+            epoch_record.update(val_metrics)
+            print(
+                f"Epoch [{epoch+1}/{epochs}] Train Loss: {avg_train_loss:.4f} | "
+                f"Val Loss: {val_metrics['val_loss']:.4f} | "
+                f"Val Recall@1: {val_metrics['val_recall_1']}% | "
+                f"Val Recall@5: {val_metrics['val_recall_5']}%"
+            )
+
+            # Best model tracking
+            if val_metrics["val_loss"] < best_val_loss:
+                best_val_loss = val_metrics["val_loss"]
+                best_metrics = dict(val_metrics)
+                torch.save(sar_encoder.state_dict(), SAVE_DIR / "best_sar_encoder.pth")
+                torch.save(optical_encoder.state_dict(), SAVE_DIR / "best_optical_encoder.pth")
+        else:
+            print(f"Epoch [{epoch+1}/{epochs}] Train Loss: {avg_train_loss:.4f}")
+
+        history.append(epoch_record)
+
+        # Standard checkpoints (backward-compatible)
+        torch.save(sar_encoder.state_dict(), SAVE_DIR / "sar_encoder.pth")
+        torch.save(optical_encoder.state_dict(), SAVE_DIR / "optical_encoder.pth")
+
+    # Save training metadata report
+    meta_report = {
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "epochs": epochs,
+        "batch_size": batch_size,
+        "lr": lr,
+        "val_split": val_split,
+        "device": DEVICE.type,
+        "best_metrics": best_metrics,
+        "history": history,
+    }
+    with open(SAVE_DIR / "training_history.json", "w", encoding="utf-8") as f:
+        json.dump(meta_report, f, indent=2)
+
+    print("Training completed. Checkpoints and training history saved to saved_model/")
+    return best_metrics or {"train_loss": round(avg_train_loss, 4)}
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Train the GeoSat dual encoder.')
-    parser.add_argument('--epochs', type=int, default=DEFAULT_EPOCHS)
-    parser.add_argument('--max-samples', type=int, default=MAX_TRAIN_SAMPLES)
-    parser.add_argument('--batch-size', type=int, default=BATCH_SIZE)
-    parser.add_argument('--lr', type=float, default=1e-4)
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train the GeoSat dual encoder.")
+    parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
+    parser.add_argument("--max-samples", type=int, default=MAX_TRAIN_SAMPLES)
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--val-split", type=float, default=0.2, help="Fraction for validation split")
+    parser.add_argument("--no-augment", action="store_true", help="Disable training data augmentation")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for deterministic split")
     args = parser.parse_args()
+
     if args.epochs < 1:
-        parser.error('--epochs must be at least 1')
+        parser.error("--epochs must be at least 1")
     if args.max_samples is not None and args.max_samples < 1:
-        parser.error('--max-samples must be at least 1')
+        parser.error("--max-samples must be at least 1")
     if args.batch_size < 1:
-        parser.error('--batch-size must be at least 1')
+        parser.error("--batch-size must be at least 1")
     if args.lr <= 0:
-        parser.error('--lr must be positive')
+        parser.error("--lr must be positive")
+    if not (0.0 <= args.val_split < 1.0):
+        parser.error("--val-split must be in [0.0, 1.0)")
+
     train(
         epochs=args.epochs,
         max_samples=args.max_samples,
         batch_size=args.batch_size,
         lr=args.lr,
+        val_split=args.val_split,
+        augment=not args.no_augment,
+        seed=args.seed,
     )
