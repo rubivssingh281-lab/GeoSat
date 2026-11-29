@@ -36,8 +36,10 @@ GeoSat trains two ResNet18-based encoder networks — one for SAR imagery and on
 │   │   └── optical_cache.json
 │   ├── flask_backend.py              # REST API server (port 5000)
 │   ├── train.py                      # Dual-encoder contrastive training
+│   ├── evaluate.py                   # Formal cross-modal retrieval evaluation (Recall@K, MRR)
 │   ├── test_retrieval.py             # CLI retrieval evaluation script
 │   ├── test_security.py              # Automated cybersecurity test suite
+│   ├── test_ml_pipeline.py           # Automated ML pipeline & batch retrieval test suite
 │   └── requirements.txt              # Backend dependencies
 ├── frontend/
 │   ├── index.html                    # Decoupled web interface
@@ -100,10 +102,18 @@ When Layout A directories are not found, the scripts automatically fall back to 
 ## Training
 
 ```bash
+# Standard training with validation split and data augmentation
 python backend/train.py
+
+# Custom training hyperparameters
+python backend/train.py --epochs 15 --batch-size 64 --lr 1e-4 --val-split 0.2 --seed 42
 ```
 
-The script trains both encoders end-to-end using a symmetric InfoNCE contrastive loss. Checkpoints are saved to `saved_model/` after each epoch.
+The script trains both encoders end-to-end using symmetric InfoNCE contrastive loss with modern ML pipeline optimizations:
+- **Satellite Data Augmentations**: Satellite imagery is reflection-invariant; random horizontal and vertical flips are applied during training.
+- **Cosine Annealing Scheduler**: Decays learning rate with a cosine curve (`CosineAnnealingLR`) down to `1e-6`.
+- **Validation Split & Best Checkpointing**: Evaluates validation loss and Recall@1/Recall@5 after each epoch, saving `best_sar_encoder.pth` and `best_optical_encoder.pth` whenever validation improves.
+- **Automatic Mixed Precision (AMP)**: Accelerates GPU training via `torch.amp.autocast` and `GradScaler`.
 
 **Default training configuration**
 
@@ -114,7 +124,29 @@ The script trains both encoders end-to-end using a symmetric InfoNCE contrastive
 | Max training samples | All | 2,000 |
 | Image size | 224 × 224 | 224 × 224 |
 | Embedding dimension | 256 | 256 |
+| Validation split | 20% | 20% |
+| LR Scheduler | CosineAnnealingLR | CosineAnnealingLR |
 | Workers | 4 | 0 |
+
+---
+
+## Cross-Modal Evaluation (Recall@K, MRR, mAP)
+
+Evaluate model retrieval accuracy across bidirectional matching (SAR $\to$ Optical and Optical $\to$ SAR):
+
+```bash
+# Run formal cross-modal evaluation on the dataset
+python backend/evaluate.py
+
+# Evaluate using best validation checkpoint with custom K cutoffs
+python backend/evaluate.py --use-best --k-values 1 5 10 --save-json saved_model/evaluation_report.json
+```
+
+**Evaluated Metrics:**
+- **Recall@K (R@1, R@5, R@10)**: Percentage of queries whose ground-truth counterpart appears within the top-$K$ matches.
+- **Mean Reciprocal Rank (MRR)**: Average reciprocal rank of the ground-truth target across all queries: $\frac{1}{N}\sum_{i=1}^N \frac{1}{\text{rank}_i}$.
+- **Mean Average Precision (mAP)**: Average precision score for cross-modal rankings.
+- **Median Rank (MedR)**: The median position of the target image across the entire archive.
 
 ---
 
@@ -164,11 +196,13 @@ The API runs at `http://127.0.0.1:5000` by default.
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/api/health` | Health check and device info |
-| `GET` | `/api/status` | Dataset, model, and cache status |
-| `GET` | `/api/metrics` | In-process query counts and average latency |
+| `GET` | `/api/status` | Dataset, model, cache status, and benchmark report |
+| `GET` | `/api/metrics` | In-process query counts, batch metrics, and latency |
 | `GET` | `/api/images/<kind>` | List images (`sar` or `optical`) |
 | `GET` | `/api/image/<kind>/<filename>` | Serve an individual image |
-| `POST` | `/api/retrieve` | Run SAR-to-optical retrieval |
+| `POST` | `/api/retrieve` | Single-query SAR-to-optical retrieval with optional `min_score` |
+| `POST` | `/api/retrieve/batch` | Parallel vectorized batch retrieval for multiple queries |
+| `GET/POST`| `/api/cache/warmup` | Pre-load models and embeddings into memory cache |
 
 ### Retrieval request
 
@@ -309,7 +343,6 @@ Every response includes hardened HTTP defense headers:
 
 ## Known Limitations
 
-- No formal evaluation metrics script (Recall@K, mAP) is included.
 - Text and map-region search tabs are UI placeholders; image upload is the supported query mode.
 - Query metrics are process-local and are not intended to replace production monitoring.
 - The Flask server is intended for development use; deploy behind a production WSGI server (e.g. Gunicorn) for production workloads.

@@ -1,0 +1,168 @@
+from pathlib import Path
+import pytest
+import torch
+import torch.nn.functional as F
+
+from flask_backend import (
+    app,
+    get_data_dirs,
+    list_images,
+    retrieve_matches,
+    retrieve_matches_batch,
+    warmup_models_and_cache,
+)
+from train import (
+    Encoder,
+    SAROpticalDataset,
+    contrastive_loss,
+    split_paired_files,
+)
+from evaluate import compute_retrieval_metrics_from_sims
+
+
+@pytest.fixture
+def client():
+    app.config["TESTING"] = True
+    with app.test_client() as test_client:
+        yield test_client
+
+
+def test_dataset_splitting_and_augmentation():
+    sample_files = [f"image_{i:03d}.png" for i in range(20)]
+    train_files, val_files = split_paired_files(sample_files, val_split=0.2, seed=42)
+
+    assert len(train_files) == 16
+    assert len(val_files) == 4
+    assert set(train_files).isdisjoint(set(val_files))
+
+    # Test deterministic seed repeatability
+    train_2, val_2 = split_paired_files(sample_files, val_split=0.2, seed=42)
+    assert train_files == train_2
+    assert val_files == val_2
+
+
+def test_sar_optical_dataset_shapes():
+    sar_dir, optical_dir = get_data_dirs()
+    assert sar_dir is not None and optical_dir is not None
+
+    dataset_augmented = SAROpticalDataset(sar_dir, optical_dir, augment=True)
+    dataset_eval = SAROpticalDataset(sar_dir, optical_dir, augment=False)
+
+    assert len(dataset_augmented) > 0
+    assert len(dataset_eval) == len(dataset_augmented)
+
+    sar_img, opt_img, fname = dataset_eval[0]
+    assert sar_img.shape == (3, 224, 224)
+    assert opt_img.shape == (3, 224, 224)
+    assert isinstance(fname, str)
+
+
+def test_contrastive_loss_gradient_flow():
+    sar_embed = torch.randn(8, 256, requires_grad=True)
+    opt_embed = torch.randn(8, 256, requires_grad=True)
+
+    sar_norm = F.normalize(sar_embed, dim=1)
+    opt_norm = F.normalize(opt_embed, dim=1)
+
+    loss = contrastive_loss(sar_norm, opt_norm, temperature=0.07)
+    assert loss.item() > 0.0
+    assert loss.requires_grad is True
+
+    loss.backward()
+    assert sar_embed.grad is not None
+    assert opt_embed.grad is not None
+
+
+def test_eval_metrics_perfect_retrieval():
+    # 5x5 identity matrix represents perfect rank 1 retrieval
+    identity_sims = torch.eye(5)
+    metrics = compute_retrieval_metrics_from_sims(identity_sims, k_values=(1, 5))
+
+    assert metrics["R@1"] == 100.0
+    assert metrics["R@5"] == 100.0
+    assert metrics["MRR"] == 1.0
+    assert metrics["MeanRank"] == 1.0
+    assert metrics["MedianRank"] == 1.0
+
+
+def test_eval_metrics_imperfect_retrieval():
+    # Construct similarity matrix where target is at rank 2
+    sims = torch.tensor([
+        [0.8, 0.9, 0.1],  # target 0 has score 0.8, rank 2
+        [0.9, 0.8, 0.1],  # target 1 has score 0.8, rank 2
+        [0.9, 0.1, 0.8],  # target 2 has score 0.8, rank 2
+    ])
+    metrics = compute_retrieval_metrics_from_sims(sims, k_values=(1, 2))
+
+    assert metrics["R@1"] == 0.0
+    assert metrics["R@2"] == 100.0
+    assert metrics["MRR"] == 0.5
+    assert metrics["MeanRank"] == 2.0
+
+
+def test_batch_retrieval_endpoint(client):
+    sar_dir, _ = get_data_dirs()
+    sar_files = list_images(sar_dir)
+    assert len(sar_files) >= 2
+
+    query_samples = sar_files[:2]
+    payload = {
+        "queries": query_samples,
+        "k": 4,
+        "limit": 30,
+    }
+
+    res = client.post("/api/retrieve/batch", json=payload)
+    assert res.status_code == 200
+
+    data = res.get_json()
+    assert data["total_queries"] == 2
+    assert len(data["results"]) == 2
+    assert data["database_connected"] is True
+
+    first = data["results"][0]
+    assert first["query"] == query_samples[0]
+    assert first["count"] > 0
+    assert len(first["results"]) > 0
+
+
+def test_similarity_threshold_filtering(client):
+    sar_dir, _ = get_data_dirs()
+    sar_files = list_images(sar_dir)
+    assert len(sar_files) >= 1
+
+    query = sar_files[0]
+    # Set high valid threshold (1.0) to verify filtering out matches < 1.0
+    payload = {
+        "query_file": query,
+        "k": 5,
+        "min_score": 1.0,
+    }
+
+    res = client.post("/api/retrieve", json=payload)
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["count"] == 0
+    assert data["results"] == []
+
+    # Also verify that invalid min_score > 1.0 triggers 400 validation error
+    invalid_res = client.post("/api/retrieve", json={"query_file": query, "min_score": 1.5})
+    assert invalid_res.status_code == 400
+
+
+def test_cache_warmup_endpoint(client):
+    res = client.get("/api/cache/warmup")
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["status"] == "warm"
+    assert data["models_ready"] is True
+    assert data["cached_images"] > 0
+
+
+def test_status_endpoint_reports_batch_and_benchmark(client):
+    res = client.get("/api/status")
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["batch_retrieval_supported"] is True
+    assert data["max_batch_queries"] == 50
+    assert "evaluation_benchmark" in data
