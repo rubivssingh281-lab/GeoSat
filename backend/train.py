@@ -257,6 +257,10 @@ def train(
     val_split: float = 0.2,
     augment: bool = True,
     seed: int = 42,
+    temperature: float = 0.07,
+    grad_clip: float = 1.0,
+    early_stopping_patience: int | None = None,
+    resume: bool = False,
 ) -> dict[str, float]:
     sar_dir, optical_dir = get_data_dirs()
     SAVE_DIR.mkdir(parents=True, exist_ok=True)
@@ -273,7 +277,10 @@ def train(
 
     print(f"Using device: {DEVICE}")
     print(f"Dataset: {len(available_files)} total ({len(train_files)} train, {len(val_files)} val)")
-    print(f"Epochs: {epochs}, Batch size: {batch_size}, LR: {lr}, Augment: {augment}")
+    print(
+        f"Epochs: {epochs}, Batch size: {batch_size}, LR: {lr}, "
+        f"Temp: {temperature}, GradClip: {grad_clip}, Augment: {augment}"
+    )
 
     train_dataset = SAROpticalDataset(sar_dir, optical_dir, files=train_files, augment=augment)
     train_loader = DataLoader(
@@ -302,6 +309,20 @@ def train(
     sar_encoder = Encoder().to(DEVICE)
     optical_encoder = Encoder().to(DEVICE)
 
+    if resume:
+        sar_ckpt = SAVE_DIR / "sar_encoder.pth"
+        opt_ckpt = SAVE_DIR / "optical_encoder.pth"
+        if sar_ckpt.exists() and opt_ckpt.exists():
+            try:
+                sar_encoder.load_state_dict(torch.load(sar_ckpt, map_location=DEVICE, weights_only=True))
+                optical_encoder.load_state_dict(torch.load(opt_ckpt, map_location=DEVICE, weights_only=True))
+            except TypeError:
+                sar_encoder.load_state_dict(torch.load(sar_ckpt, map_location=DEVICE))
+                optical_encoder.load_state_dict(torch.load(opt_ckpt, map_location=DEVICE))
+            print("Resumed encoder weights from saved_model/ checkpoints.")
+        else:
+            print("Resume requested, but checkpoints not found. Starting from scratch.")
+
     params = list(sar_encoder.parameters()) + list(optical_encoder.parameters())
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
@@ -312,6 +333,7 @@ def train(
     best_val_loss = float("inf")
     best_metrics: dict[str, float] = {}
     history: list[dict[str, float]] = []
+    epochs_without_improvement = 0
 
     for epoch in range(epochs):
         sar_encoder.train()
@@ -328,9 +350,12 @@ def train(
             with torch.amp.autocast(device_type=DEVICE.type, enabled=use_amp):
                 sar_embed = sar_encoder(sar_imgs)
                 optical_embed = optical_encoder(optical_imgs)
-                loss = contrastive_loss(sar_embed, optical_embed)
+                loss = contrastive_loss(sar_embed, optical_embed, temperature=temperature)
 
             scaler.scale(loss).backward()
+            if grad_clip > 0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
             scaler.step(optimizer)
             scaler.update()
 
@@ -348,7 +373,9 @@ def train(
 
         # Validation evaluation
         if val_loader is not None:
-            val_metrics = evaluate_validation(sar_encoder, optical_encoder, val_loader)
+            val_metrics = evaluate_validation(
+                sar_encoder, optical_encoder, val_loader, temperature=temperature
+            )
             epoch_record.update(val_metrics)
             print(
                 f"Epoch [{epoch+1}/{epochs}] Train Loss: {avg_train_loss:.4f} | "
@@ -357,12 +384,15 @@ def train(
                 f"Val Recall@5: {val_metrics['val_recall_5']}%"
             )
 
-            # Best model tracking
+            # Best model tracking & early stopping
             if val_metrics["val_loss"] < best_val_loss:
                 best_val_loss = val_metrics["val_loss"]
                 best_metrics = dict(val_metrics)
+                epochs_without_improvement = 0
                 torch.save(sar_encoder.state_dict(), SAVE_DIR / "best_sar_encoder.pth")
                 torch.save(optical_encoder.state_dict(), SAVE_DIR / "best_optical_encoder.pth")
+            else:
+                epochs_without_improvement += 1
         else:
             print(f"Epoch [{epoch+1}/{epochs}] Train Loss: {avg_train_loss:.4f}")
 
@@ -372,12 +402,23 @@ def train(
         torch.save(sar_encoder.state_dict(), SAVE_DIR / "sar_encoder.pth")
         torch.save(optical_encoder.state_dict(), SAVE_DIR / "optical_encoder.pth")
 
+        if (
+            early_stopping_patience is not None
+            and val_loader is not None
+            and epochs_without_improvement >= early_stopping_patience
+        ):
+            print(f"Early stopping triggered after {epoch + 1} epochs (patience={early_stopping_patience}).")
+            break
+
     # Save training metadata report
     meta_report = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "epochs": epochs,
+        "epochs_completed": len(history),
+        "epochs_configured": epochs,
         "batch_size": batch_size,
         "lr": lr,
+        "temperature": temperature,
+        "grad_clip": grad_clip,
         "val_split": val_split,
         "device": DEVICE.type,
         "best_metrics": best_metrics,
@@ -399,6 +440,15 @@ if __name__ == "__main__":
     parser.add_argument("--val-split", type=float, default=0.2, help="Fraction for validation split")
     parser.add_argument("--no-augment", action="store_true", help="Disable training data augmentation")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for deterministic split")
+    parser.add_argument("--temperature", type=float, default=0.07, help="InfoNCE contrastive temperature")
+    parser.add_argument("--grad-clip", type=float, default=1.0, help="Max gradient L2 norm (0 to disable)")
+    parser.add_argument(
+        "--early-stopping-patience",
+        type=int,
+        default=None,
+        help="Stop early if validation loss does not improve for N epochs",
+    )
+    parser.add_argument("--resume", action="store_true", help="Resume training from saved_model checkpoints")
     args = parser.parse_args()
 
     if args.epochs < 1:
@@ -411,6 +461,12 @@ if __name__ == "__main__":
         parser.error("--lr must be positive")
     if not (0.0 <= args.val_split < 1.0):
         parser.error("--val-split must be in [0.0, 1.0)")
+    if args.temperature <= 0:
+        parser.error("--temperature must be positive")
+    if args.grad_clip < 0:
+        parser.error("--grad-clip must be non-negative")
+    if args.early_stopping_patience is not None and args.early_stopping_patience < 1:
+        parser.error("--early-stopping-patience must be at least 1")
 
     train(
         epochs=args.epochs,
@@ -420,4 +476,8 @@ if __name__ == "__main__":
         val_split=args.val_split,
         augment=not args.no_augment,
         seed=args.seed,
+        temperature=args.temperature,
+        grad_clip=args.grad_clip,
+        early_stopping_patience=args.early_stopping_patience,
+        resume=args.resume,
     )
