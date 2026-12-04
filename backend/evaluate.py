@@ -78,6 +78,49 @@ def compute_retrieval_metrics_from_sims(
     return metrics
 
 
+def _compute_uniformity(embeddings: torch.Tensor, t: float = 2.0) -> float:
+    """Wang & Isola (2020) hyperspherical uniformity: log E[exp(-t ||u - v||^2)] over i != j."""
+    n = embeddings.size(0)
+    if n < 2:
+        return 0.0
+    sq_dists = torch.pdist(embeddings, p=2).pow(2)
+    return float(torch.log(torch.exp(-t * sq_dists).mean()).item())
+
+
+def compute_embedding_diagnostics(
+    sar_embeddings: torch.Tensor,
+    optical_embeddings: torch.Tensor,
+) -> dict[str, float]:
+    """Compute contrastive representation quality diagnostics (alignment, uniformity, margin)."""
+    n = sar_embeddings.size(0)
+    if n == 0:
+        return {}
+
+    sar_norm = F.normalize(sar_embeddings.float(), dim=1)
+    opt_norm = F.normalize(optical_embeddings.float(), dim=1)
+
+    sims = torch.matmul(sar_norm, opt_norm.T)
+    pos_sims = torch.diag(sims)
+    pos_mean = float(pos_sims.mean().item())
+
+    if n > 1:
+        mask = ~torch.eye(n, dtype=torch.bool, device=sims.device)
+        neg_mean = float(sims[mask].mean().item())
+    else:
+        neg_mean = 0.0
+
+    alignment_l2 = float((sar_norm - opt_norm).pow(2).sum(dim=1).mean().item())
+
+    return {
+        "positive_mean_cosine": round(pos_mean, 4),
+        "negative_mean_cosine": round(neg_mean, 4),
+        "contrastive_margin": round(pos_mean - neg_mean, 4),
+        "alignment_l2": round(alignment_l2, 4),
+        "sar_uniformity": round(_compute_uniformity(sar_norm), 4),
+        "optical_uniformity": round(_compute_uniformity(opt_norm), 4),
+    }
+
+
 def evaluate_cross_modal(
     sar_encoder: Encoder,
     optical_encoder: Encoder,
@@ -122,6 +165,7 @@ def evaluate_cross_modal(
 
     sar_to_optical = compute_retrieval_metrics_from_sims(sims, k_values=k_values)
     optical_to_sar = compute_retrieval_metrics_from_sims(sims.T, k_values=k_values)
+    diagnostics = compute_embedding_diagnostics(sar_embeddings, opt_embeddings)
 
     # Compute overall mean metrics
     mean_metrics: dict[str, Any] = {}
@@ -140,6 +184,7 @@ def evaluate_cross_modal(
         "sar_to_optical": sar_to_optical,
         "optical_to_sar": optical_to_sar,
         "mean_bidirectional": mean_metrics,
+        "embedding_diagnostics": diagnostics,
     }
 
 
@@ -208,6 +253,14 @@ def run_evaluation(
     print("-" * 50)
     print(f" Bidirectional   | {mean.get('R@1', 0):>5.1f}% | {mean.get('R@5', 0):>5.1f}% | {mean.get('R@10', 0):>5.1f}% | {mean.get('MRR', 0):>6.4f} |  —  ")
     print("=" * 50)
+    diag = report.get("embedding_diagnostics", {})
+    if diag:
+        print(
+            f" Diagnostics: PosCos={diag.get('positive_mean_cosine', 0):.4f}, "
+            f"NegCos={diag.get('negative_mean_cosine', 0):.4f}, "
+            f"Margin={diag.get('contrastive_margin', 0):.4f}, "
+            f"Uniformity(SAR/Opt)={diag.get('sar_uniformity', 0):.3f}/{diag.get('optical_uniformity', 0):.3f}"
+        )
 
     target_json = save_json or (SAVE_DIR / "evaluation_report.json")
     target_json.parent.mkdir(parents=True, exist_ok=True)

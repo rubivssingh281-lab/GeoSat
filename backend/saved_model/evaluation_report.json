@@ -1,8 +1,8 @@
 {
-  "timestamp": "2026-11-29 19:09:42",
+  "timestamp": "2026-12-04 14:57:25",
   "evaluated_samples": 30,
   "device": "cpu",
-  "elapsed_sec": 1.28,
+  "elapsed_sec": 1.5,
   "sar_to_optical": {
     "R@1": 3.33,
     "R@5": 16.67,
@@ -29,5 +29,13 @@
     "R@10": 35.0,
     "MRR": 0.131,
     "mAP": 0.131
+  },
+  "embedding_diagnostics": {
+    "positive_mean_cosine": 0.8074,
+    "negative_mean_cosine": 0.8074,
+    "contrastive_margin": 0.0,
+    "alignment_l2": 0.3852,
+    "sar_uniformity": -0.0019,
+    "optical_uniformity": -0.0019
   }
 }
