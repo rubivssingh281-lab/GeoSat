@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import os
+import random
 from PIL import Image
 import pytest
 import torch
@@ -19,6 +20,7 @@ from train import (
     Encoder,
     SAROpticalDataset,
     contrastive_loss,
+    set_random_seed,
     split_paired_files,
     train,
 )
@@ -114,6 +116,16 @@ def test_contrastive_loss_gradient_flow():
 def test_training_rejects_invalid_configuration(config):
     with pytest.raises(ValueError):
         train(**config)
+
+
+def test_training_seed_reproduces_python_and_torch_randomness():
+    set_random_seed(123)
+    first = (torch.rand(3), random.random())
+    set_random_seed(123)
+    second = (torch.rand(3), random.random())
+
+    assert torch.equal(first[0], second[0])
+    assert first[1] == second[1]
 
 
 def test_eval_metrics_perfect_retrieval():

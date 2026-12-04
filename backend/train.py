@@ -33,6 +33,16 @@ def get_device() -> torch.device:
     return torch.device("cpu")
 
 
+def set_random_seed(seed: int) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
 DEVICE = get_device()
 
 USE_CPU_FALLBACK = DEVICE.type == "cpu"
@@ -280,6 +290,7 @@ def train(
     if early_stopping_patience is not None and early_stopping_patience < 1:
         raise ValueError("early_stopping_patience must be at least 1 when provided.")
 
+    set_random_seed(seed)
     sar_dir, optical_dir = get_data_dirs()
     SAVE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -320,9 +331,6 @@ def train(
             num_workers=NUM_WORKERS,
             pin_memory=PIN_MEMORY,
         )
-
-    if DEVICE.type == "cuda":
-        torch.backends.cudnn.benchmark = True
 
     sar_encoder = Encoder().to(DEVICE)
     optical_encoder = Encoder().to(DEVICE)
