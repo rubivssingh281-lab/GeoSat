@@ -102,17 +102,6 @@ class SAROpticalDataset(Dataset):
             transforms.Resize((224, 224)),
         ]
 
-        if self.augment:
-            # Satellite earth imagery is invariant to horizontal and vertical reflections
-            sar_base_transforms.extend([
-                transforms.RandomHorizontalFlip(p=0.5),
-                transforms.RandomVerticalFlip(p=0.5),
-            ])
-            optical_base_transforms.extend([
-                transforms.RandomHorizontalFlip(p=0.5),
-                transforms.RandomVerticalFlip(p=0.5),
-            ])
-
         sar_base_transforms.extend([
             transforms.ToTensor(),
             transforms.Normalize(norm_mean, norm_std),
@@ -134,9 +123,20 @@ class SAROpticalDataset(Dataset):
         optical_path = self.optical_dir / filename
 
         with Image.open(sar_path) as img:
-            sar_img = self.transform_sar(img.convert("L"))
+            sar_source = img.convert("L")
         with Image.open(optical_path) as img:
-            optical_img = self.transform_optical(img.convert("RGB"))
+            optical_source = img.convert("RGB")
+
+        if self.augment:
+            if random.random() < 0.5:
+                sar_source = sar_source.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                optical_source = optical_source.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            if random.random() < 0.5:
+                sar_source = sar_source.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+                optical_source = optical_source.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+
+        sar_img = self.transform_sar(sar_source)
+        optical_img = self.transform_optical(optical_source)
 
         return sar_img, optical_img, filename
 

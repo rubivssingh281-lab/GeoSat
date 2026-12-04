@@ -1,4 +1,5 @@
 from pathlib import Path
+from PIL import Image
 import pytest
 import torch
 import torch.nn.functional as F
@@ -55,6 +56,26 @@ def test_sar_optical_dataset_shapes():
     assert sar_img.shape == (3, 224, 224)
     assert opt_img.shape == (3, 224, 224)
     assert isinstance(fname, str)
+
+
+def test_paired_augmentation_uses_same_spatial_flips(tmp_path, monkeypatch):
+    sar_dir = tmp_path / "sar"
+    optical_dir = tmp_path / "optical"
+    sar_dir.mkdir()
+    optical_dir.mkdir()
+
+    pattern = [x * 32 + y * 4 for y in range(8) for x in range(8)]
+    sar_image = Image.new("L", (8, 8))
+    sar_image.putdata(pattern)
+    sar_image.save(sar_dir / "pair.png")
+    sar_image.convert("RGB").save(optical_dir / "pair.png")
+    monkeypatch.setattr("train.random.random", lambda: 0.0)
+
+    sar_tensor, optical_tensor, _ = SAROpticalDataset(
+        sar_dir, optical_dir, augment=True
+    )[0]
+
+    assert torch.equal(sar_tensor, optical_tensor)
 
 
 def test_contrastive_loss_gradient_flow():
