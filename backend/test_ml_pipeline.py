@@ -17,6 +17,7 @@ from train import (
     SAROpticalDataset,
     contrastive_loss,
     split_paired_files,
+    train,
 )
 from evaluate import compute_retrieval_metrics_from_sims
 
@@ -92,6 +93,24 @@ def test_contrastive_loss_gradient_flow():
     loss.backward()
     assert sar_embed.grad is not None
     assert opt_embed.grad is not None
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"epochs": 0},
+        {"batch_size": 0},
+        {"max_samples": 0},
+        {"lr": float("inf")},
+        {"temperature": 0},
+        {"grad_clip": -1},
+        {"val_split": 1},
+        {"early_stopping_patience": 0},
+    ],
+)
+def test_training_rejects_invalid_configuration(config):
+    with pytest.raises(ValueError):
+        train(**config)
 
 
 def test_eval_metrics_perfect_retrieval():

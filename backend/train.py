@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import os
 import random
 import time
@@ -262,6 +263,23 @@ def train(
     early_stopping_patience: int | None = None,
     resume: bool = False,
 ) -> dict[str, float]:
+    if epochs < 1:
+        raise ValueError("epochs must be at least 1.")
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1.")
+    if max_samples is not None and max_samples < 1:
+        raise ValueError("max_samples must be at least 1 when provided.")
+    if not math.isfinite(lr) or lr <= 0:
+        raise ValueError("lr must be a finite positive number.")
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("temperature must be a finite positive number.")
+    if not math.isfinite(grad_clip) or grad_clip < 0:
+        raise ValueError("grad_clip must be a finite non-negative number.")
+    if not math.isfinite(val_split) or not 0 <= val_split < 1:
+        raise ValueError("val_split must be between 0 (inclusive) and 1 (exclusive).")
+    if early_stopping_patience is not None and early_stopping_patience < 1:
+        raise ValueError("early_stopping_patience must be at least 1 when provided.")
+
     sar_dir, optical_dir = get_data_dirs()
     SAVE_DIR.mkdir(parents=True, exist_ok=True)
 
