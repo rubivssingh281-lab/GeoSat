@@ -1,9 +1,12 @@
 from pathlib import Path
+import json
+import os
 from PIL import Image
 import pytest
 import torch
 import torch.nn.functional as F
 
+import flask_backend as backend
 from flask_backend import (
     app,
     get_data_dirs,
@@ -210,6 +213,46 @@ def test_cache_warmup_endpoint(client):
     assert data["status"] == "warm"
     assert data["models_ready"] is True
     assert data["cached_images"] > 0
+
+
+def test_disk_cache_invalidates_when_source_image_changes(tmp_path, monkeypatch):
+    optical_dir = tmp_path / "optical"
+    optical_dir.mkdir()
+    image_path = optical_dir / "scene.png"
+    image_path.write_bytes(b"first")
+    signature = backend._file_signature(image_path)
+    assert signature is not None
+
+    cache_path = tmp_path / "embeddings.pt"
+    files_path = tmp_path / "files.txt"
+    metadata_path = tmp_path / "cache.json"
+    cache_path.write_bytes(b"cached tensor")
+    files_path.write_text("scene.png\n", encoding="utf-8")
+    metadata_path.write_text(
+        json.dumps({
+            "optical_dir": str(optical_dir.resolve()),
+            "embedding_dimension": backend.EMBEDDING_DIM,
+            "count": 1,
+            "optical_file_signatures": [{
+                "filename": "scene.png",
+                "mtime_ns": signature[0],
+                "size": signature[1],
+            }],
+            "optical_model_mtime_ns": None,
+            "optical_model_size": None,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(backend, "EMBEDDING_CACHE_PATH", cache_path)
+    monkeypatch.setattr(backend, "EMBEDDING_FILES_LIST", files_path)
+    monkeypatch.setattr(backend, "CACHE_METADATA_PATH", metadata_path)
+
+    assert backend.cache_is_valid(["scene.png"], optical_dir)
+
+    image_path.write_bytes(b"changed")
+    os.utime(image_path, ns=(signature[0] + 1_000_000, signature[0] + 1_000_000))
+
+    assert not backend.cache_is_valid(["scene.png"], optical_dir)
 
 
 def test_status_endpoint_reports_batch_and_benchmark(client):

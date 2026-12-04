@@ -550,10 +550,26 @@ def _read_disk_cache_manifest(
     except (OSError, json.JSONDecodeError):
         return None
 
+    if not isinstance(metadata, dict) or metadata.get("count") != len(cached_files):
+        return None
     if metadata.get("optical_dir") != str(optical_dir.resolve()):
         return None
     if metadata.get("embedding_dimension") != EMBEDDING_DIM:
         return None
+
+    file_signatures = metadata.get("optical_file_signatures")
+    if not isinstance(file_signatures, list) or len(file_signatures) != len(cached_files):
+        return None
+    for filename, recorded in zip(cached_files, file_signatures):
+        if not isinstance(recorded, dict) or recorded.get("filename") != filename:
+            return None
+        signature = _file_signature(optical_dir / filename)
+        if (
+            signature is None
+            or recorded.get("mtime_ns") != signature[0]
+            or recorded.get("size") != signature[1]
+        ):
+            return None
 
     model_sig = _file_signature(OPTICAL_MODEL)
     recorded_mtime = metadata.get("optical_model_mtime_ns")
@@ -708,10 +724,22 @@ def build_optical_database(
 
         cpu_embeddings = torch.cat(embedding_batches, dim=0)
 
+        optical_file_signatures = []
+        for filename in selected_files:
+            signature = _file_signature(optical_dir / filename)
+            if signature is None:
+                raise RuntimeError(f"Failed to stat indexed optical image '{filename}'.")
+            optical_file_signatures.append({
+                "filename": filename,
+                "mtime_ns": signature[0],
+                "size": signature[1],
+            })
+
         metadata = {
             "optical_dir": str(optical_dir.resolve()),
             "embedding_dimension": int(cpu_embeddings.shape[1]),
             "count": len(selected_files),
+            "optical_file_signatures": optical_file_signatures,
             "optical_model_mtime_ns": model_sig[0] if model_sig is not None else None,
             "optical_model_size": model_sig[1] if model_sig is not None else None,
         }
