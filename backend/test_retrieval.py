@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 from pathlib import Path
 import torch
@@ -117,7 +118,7 @@ def build_optical_database(optical_encoder, limit=None, refresh_cache=False):
     )
 
     embeddings = []
-    with torch.no_grad():
+    with torch.inference_mode():
         for batch_images, _ in loader:
             batch_images = batch_images.to(DEVICE)
             batch_embeddings = optical_encoder(batch_images).cpu()
@@ -131,8 +132,23 @@ def build_optical_database(optical_encoder, limit=None, refresh_cache=False):
     return files, embeddings
 
 
-def retrieve_top_k(query_sar_file, k=5, limit=None, refresh_cache=False, no_show=False, save_plot=None):
-    if not os.path.exists(SAR_MODEL) or not os.path.exists(OPTICAL_MODEL):
+def retrieve_top_k(
+    query_sar_file,
+    k=5,
+    limit=None,
+    refresh_cache=False,
+    no_show=False,
+    save_plot=None,
+    min_score=None,
+    use_best=False,
+    json_out=None,
+):
+    best_sar = str(PROJECT_DIR / 'saved_model' / 'best_sar_encoder.pth')
+    best_opt = str(PROJECT_DIR / 'saved_model' / 'best_optical_encoder.pth')
+    sar_ckpt = best_sar if use_best and os.path.exists(best_sar) else SAR_MODEL
+    opt_ckpt = best_opt if use_best and os.path.exists(best_opt) else OPTICAL_MODEL
+
+    if not os.path.exists(sar_ckpt) or not os.path.exists(opt_ckpt):
         raise FileNotFoundError(
             'Model checkpoint not found. Run train.py first and confirm saved_model/*.pth exists.'
         )
@@ -140,8 +156,8 @@ def retrieve_top_k(query_sar_file, k=5, limit=None, refresh_cache=False, no_show
     sar_encoder = Encoder().to(DEVICE)
     optical_encoder = Encoder().to(DEVICE)
 
-    sar_encoder.load_state_dict(safe_torch_load(SAR_MODEL, map_location=DEVICE))
-    optical_encoder.load_state_dict(safe_torch_load(OPTICAL_MODEL, map_location=DEVICE))
+    sar_encoder.load_state_dict(safe_torch_load(sar_ckpt, map_location=DEVICE))
+    optical_encoder.load_state_dict(safe_torch_load(opt_ckpt, map_location=DEVICE))
 
     sar_encoder.eval()
     optical_encoder.eval()
@@ -154,19 +170,42 @@ def retrieve_top_k(query_sar_file, k=5, limit=None, refresh_cache=False, no_show
     query_path = os.path.join(SAR_DIR, query_sar_file)
     query_img = load_image(query_path, transform_sar, 'L')
 
-    with torch.no_grad():
+    with torch.inference_mode():
         query_embedding = sar_encoder(query_img)
+        similarities = torch.matmul(query_embedding, optical_embeddings.T).squeeze(0)
+        top_k = min(max(1, k), len(optical_files))
+        top_scores, top_indices = torch.topk(similarities, top_k)
 
-    similarities = torch.matmul(query_embedding, optical_embeddings.T).squeeze(0)
-    top_scores, top_indices = torch.topk(similarities, k)
+    matches = []
+    filtered_indices = []
+    for score, idx in zip(top_scores.tolist(), top_indices.tolist()):
+        if min_score is not None and score < min_score:
+            continue
+        matches.append({
+            'rank': len(matches) + 1,
+            'filename': optical_files[idx],
+            'score': round(float(score), 6),
+        })
+        filtered_indices.append(idx)
 
     print(f'Using device: {DEVICE}')
     print(f'Query SAR: {query_sar_file}')
     print('Top matches:')
-    for rank, (score, idx) in enumerate(zip(top_scores, top_indices), start=1):
-        print(f'{rank}. {optical_files[idx]} | Score: {score.item():.4f}')
+    for item in matches:
+        print(f"{item['rank']}. {item['filename']} | Score: {item['score']:.4f}")
 
-    show_results(query_sar_file, optical_files, top_indices, no_show=no_show, save_plot=save_plot)
+    if json_out:
+        out_path = Path(json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps({'query': query_sar_file, 'count': len(matches), 'results': matches}, indent=2),
+            encoding='utf-8',
+        )
+        print(f'Retrieval JSON exported to {json_out}')
+
+    if filtered_indices:
+        show_results(query_sar_file, optical_files, filtered_indices, no_show=no_show, save_plot=save_plot)
+    return matches
 
 
 def show_results(query_sar_file, optical_files, top_indices, no_show=False, save_plot=None):
@@ -234,6 +273,9 @@ if __name__ == '__main__':
     parser.add_argument('--refresh-cache', action='store_true', help='Force recomputing optical embeddings')
     parser.add_argument('--no-show', action='store_true', help='Do not display GUI plot window')
     parser.add_argument('--save-plot', type=str, default=None, help='Save retrieval figure to file path')
+    parser.add_argument('--min-score', type=float, default=None, help='Minimum cosine similarity threshold')
+    parser.add_argument('--use-best', action='store_true', help='Use best_*.pth validation checkpoint if available')
+    parser.add_argument('--json-out', type=str, default=None, help='Export retrieval results to JSON file')
     args = parser.parse_args()
 
     query_file = validate_query_file(args.query)
@@ -245,4 +287,7 @@ if __name__ == '__main__':
         refresh_cache=args.refresh_cache,
         no_show=args.no_show,
         save_plot=args.save_plot,
+        min_score=args.min_score,
+        use_best=args.use_best,
+        json_out=args.json_out,
     )
