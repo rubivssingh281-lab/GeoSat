@@ -85,6 +85,7 @@ QUERY_METRICS: dict[str, Any] = {
     "batch_items_processed": 0,
     "recent_latency_ms": deque(maxlen=50),
 }
+SERVER_STARTED_AT = time.monotonic()
 
 
 class SlidingWindowRateLimiter:
@@ -165,6 +166,7 @@ def set_request_context() -> None:
     if not request_id or len(request_id) > 128:
         request_id = str(uuid.uuid4())
     setattr(request, "request_id", request_id)
+    setattr(request, "started_at", time.perf_counter())
 
 
 def problem_response(
@@ -226,6 +228,19 @@ def apply_security_and_cors_headers(response):
 
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Request-ID, Authorization"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+
+    started_at = getattr(request, "started_at", None)
+    if started_at is not None and request.path.startswith("/api/"):
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+        logger.info(
+            "api_request method=%s path=%s status=%s latency_ms=%.2f request_id=%s",
+            request.method,
+            request.path,
+            response.status_code,
+            elapsed_ms,
+            req_id or "-",
+        )
+
     return response
 
 
@@ -270,6 +285,19 @@ def _record_query_result(
             QUERY_METRICS["failed_queries"] += 1
 
 
+def _percentile(sorted_values: list[float], pct: float) -> float | None:
+    if not sorted_values:
+        return None
+    if len(sorted_values) == 1:
+        return round(sorted_values[0], 2)
+    rank = (pct / 100.0) * (len(sorted_values) - 1)
+    low = int(rank)
+    high = min(low + 1, len(sorted_values) - 1)
+    frac = rank - low
+    val = sorted_values[low] + frac * (sorted_values[high] - sorted_values[low])
+    return round(val, 2)
+
+
 def metrics_snapshot() -> dict[str, Any]:
     with _METRICS_LOCK:
         latencies = list(QUERY_METRICS["recent_latency_ms"])
@@ -280,6 +308,7 @@ def metrics_snapshot() -> dict[str, Any]:
         batch_queries = QUERY_METRICS["batch_queries"]
         batch_items = QUERY_METRICS["batch_items_processed"]
 
+    sorted_latencies = sorted(latencies)
     return {
         "total_queries": total,
         "successful_queries": successful,
@@ -289,6 +318,10 @@ def metrics_snapshot() -> dict[str, Any]:
         "batch_items_processed": batch_items,
         "average_latency_ms": round(sum(latencies) / len(latencies), 2) if latencies else None,
         "last_latency_ms": latencies[-1] if latencies else None,
+        "p50_latency_ms": _percentile(sorted_latencies, 50.0),
+        "p95_latency_ms": _percentile(sorted_latencies, 95.0),
+        "p99_latency_ms": _percentile(sorted_latencies, 99.0),
+        "uptime_seconds": round(time.monotonic() - SERVER_STARTED_AT, 2),
     }
 
 
@@ -956,12 +989,15 @@ def status():
     cache_in_memory = _is_memory_cache_loaded()
 
     eval_benchmark = None
+    eval_diagnostics = None
     if EVALUATION_REPORT_PATH.exists():
         try:
             report_data = json.loads(EVALUATION_REPORT_PATH.read_text(encoding="utf-8"))
             eval_benchmark = report_data.get("mean_bidirectional")
+            eval_diagnostics = report_data.get("embedding_diagnostics")
         except Exception:
             eval_benchmark = None
+            eval_diagnostics = None
 
     return jsonify({
         "device": DEVICE.type,
@@ -983,6 +1019,7 @@ def status():
         "batch_retrieval_supported": True,
         "max_batch_queries": MAX_BATCH_QUERIES,
         "evaluation_benchmark": eval_benchmark,
+        "embedding_diagnostics": eval_diagnostics,
     })
 
 
@@ -994,6 +1031,35 @@ def cache_warmup():
     except Exception as exc:
         logger.exception("Cache warmup failed")
         return problem_response(500, "Internal Server Error", str(exc))
+
+
+@app.route("/api/cache/invalidate", methods=["POST"])
+def cache_invalidate():
+    payload = request.get_json(silent=True) if request.is_json else {}
+    if payload is None:
+        payload = {}
+    clear_disk = False
+    if isinstance(payload, dict) and "disk" in payload:
+        try:
+            clear_disk = _parse_bool(payload["disk"], "disk")
+        except ValueError as exc:
+            return problem_response(400, "Bad Request", str(exc))
+
+    clear_memory_cache()
+    disk_removed = False
+    if clear_disk:
+        with _CACHE_LOCK:
+            for artifact in (EMBEDDING_CACHE_PATH, EMBEDDING_FILES_LIST, CACHE_METADATA_PATH):
+                if artifact.exists():
+                    artifact.unlink()
+                    disk_removed = True
+
+    return jsonify({
+        "status": "invalidated",
+        "memory_cleared": True,
+        "disk_cleared": disk_removed,
+        "cache_loaded_in_memory": _is_memory_cache_loaded(),
+    })
 
 
 @app.route("/api/images/<kind>", methods=["GET"])
