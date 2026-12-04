@@ -6,8 +6,10 @@ from PIL import Image
 import pytest
 import torch
 import torch.nn.functional as F
+from torch import nn
 
 import flask_backend as backend
+import train as ml_training
 from flask_backend import (
     app,
     get_data_dirs,
@@ -126,6 +128,57 @@ def test_training_seed_reproduces_python_and_torch_randomness():
 
     assert torch.equal(first[0], second[0])
     assert first[1] == second[1]
+
+
+def test_training_resume_restores_optimizer_and_epoch_state(tmp_path, monkeypatch):
+    sar_dir = tmp_path / "sar"
+    optical_dir = tmp_path / "optical"
+    save_dir = tmp_path / "saved_model"
+    sar_dir.mkdir()
+    optical_dir.mkdir()
+    save_dir.mkdir()
+
+    for index in range(4):
+        image = Image.new("L", (16, 16))
+        image.putdata([(x * 11 + y * 7 + index * 13) % 256 for y in range(16) for x in range(16)])
+        image.save(sar_dir / f"pair_{index}.png")
+        image.convert("RGB").save(optical_dir / f"pair_{index}.png")
+
+    class TinyEncoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = nn.AdaptiveAvgPool2d(1)
+            self.projection = nn.Linear(3, 4)
+
+        def forward(self, image):
+            return F.normalize(self.projection(self.pool(image).flatten(1)), dim=1)
+
+    monkeypatch.setattr(ml_training, "get_data_dirs", lambda: (sar_dir, optical_dir))
+    monkeypatch.setattr(ml_training, "Encoder", TinyEncoder)
+    monkeypatch.setattr(ml_training, "SAVE_DIR", save_dir)
+    monkeypatch.setattr(ml_training, "TRAINING_STATE_PATH", save_dir / "training_state.pth")
+    monkeypatch.setattr(ml_training, "DEVICE", torch.device("cpu"))
+    monkeypatch.setattr(ml_training, "NUM_WORKERS", 0)
+    monkeypatch.setattr(ml_training, "PIN_MEMORY", False)
+
+    config = {
+        "max_samples": None,
+        "batch_size": 2,
+        "lr": 1e-3,
+        "val_split": 0.25,
+        "augment": False,
+        "seed": 17,
+    }
+    ml_training.train(epochs=1, **config)
+    state = ml_training._load_training_state(save_dir / "training_state.pth")
+    assert state["completed_epoch"] == 1
+    assert state["optimizer"]["state"]
+
+    ml_training.train(epochs=2, resume=True, **config)
+    state = ml_training._load_training_state(save_dir / "training_state.pth")
+
+    assert state["completed_epoch"] == 2
+    assert len(state["history"]) == 2
 
 
 def test_eval_metrics_perfect_retrieval():

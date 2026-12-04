@@ -3,6 +3,7 @@ import json
 import math
 import os
 import random
+import tempfile
 import time
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from tqdm import tqdm
 PROJECT_DIR = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_DIR / "data"
 SAVE_DIR = PROJECT_DIR / "saved_model"
+TRAINING_STATE_PATH = SAVE_DIR / "training_state.pth"
 
 
 def get_device() -> torch.device:
@@ -41,6 +43,29 @@ def set_random_seed(seed: int) -> None:
     if hasattr(torch.backends, "cudnn"):
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
+
+
+def _atomic_torch_save(value: object, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        torch.save(value, tmp_path)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _load_training_state(path: Path) -> dict[str, object]:
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+    except TypeError:
+        state = torch.load(path, map_location="cpu")
+    if not isinstance(state, dict) or state.get("format_version") != 1:
+        raise ValueError(f"Unsupported or invalid training state checkpoint: {path}")
+    return state
 
 
 DEVICE = get_device()
@@ -335,20 +360,6 @@ def train(
     sar_encoder = Encoder().to(DEVICE)
     optical_encoder = Encoder().to(DEVICE)
 
-    if resume:
-        sar_ckpt = SAVE_DIR / "sar_encoder.pth"
-        opt_ckpt = SAVE_DIR / "optical_encoder.pth"
-        if sar_ckpt.exists() and opt_ckpt.exists():
-            try:
-                sar_encoder.load_state_dict(torch.load(sar_ckpt, map_location=DEVICE, weights_only=True))
-                optical_encoder.load_state_dict(torch.load(opt_ckpt, map_location=DEVICE, weights_only=True))
-            except TypeError:
-                sar_encoder.load_state_dict(torch.load(sar_ckpt, map_location=DEVICE))
-                optical_encoder.load_state_dict(torch.load(opt_ckpt, map_location=DEVICE))
-            print("Resumed encoder weights from saved_model/ checkpoints.")
-        else:
-            print("Resume requested, but checkpoints not found. Starting from scratch.")
-
     params = list(sar_encoder.parameters()) + list(optical_encoder.parameters())
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
@@ -360,8 +371,42 @@ def train(
     best_metrics: dict[str, float] = {}
     history: list[dict[str, float]] = []
     epochs_without_improvement = 0
+    start_epoch = 0
 
-    for epoch in range(epochs):
+    if resume:
+        if TRAINING_STATE_PATH.exists():
+            state = _load_training_state(TRAINING_STATE_PATH)
+            sar_encoder.load_state_dict(state["sar_encoder"])
+            optical_encoder.load_state_dict(state["optical_encoder"])
+            optimizer.load_state_dict(state["optimizer"])
+            scheduler.load_state_dict(state["scheduler"])
+            scheduler.T_max = epochs
+            scaler.load_state_dict(state["scaler"])
+            start_epoch = int(state["completed_epoch"])
+            best_val_loss = float(state["best_val_loss"])
+            best_metrics = state["best_metrics"]
+            history = state["history"]
+            epochs_without_improvement = int(state["epochs_without_improvement"])
+            random.setstate(state["python_rng_state"])
+            torch.set_rng_state(state["torch_rng_state"])
+            if DEVICE.type == "cuda" and state["cuda_rng_states"]:
+                torch.cuda.set_rng_state_all(state["cuda_rng_states"])
+            print(f"Resumed full training state at epoch {start_epoch}.")
+        else:
+            sar_ckpt = SAVE_DIR / "sar_encoder.pth"
+            opt_ckpt = SAVE_DIR / "optical_encoder.pth"
+            if sar_ckpt.exists() and opt_ckpt.exists():
+                try:
+                    sar_encoder.load_state_dict(torch.load(sar_ckpt, map_location=DEVICE, weights_only=True))
+                    optical_encoder.load_state_dict(torch.load(opt_ckpt, map_location=DEVICE, weights_only=True))
+                except TypeError:
+                    sar_encoder.load_state_dict(torch.load(sar_ckpt, map_location=DEVICE))
+                    optical_encoder.load_state_dict(torch.load(opt_ckpt, map_location=DEVICE))
+                print("Resumed encoder weights from saved_model/ checkpoints.")
+            else:
+                print("Resume requested, but checkpoints not found. Starting from scratch.")
+
+    for epoch in range(start_epoch, epochs):
         sar_encoder.train()
         optical_encoder.train()
         total_loss = 0.0
@@ -427,6 +472,22 @@ def train(
         # Standard checkpoints (backward-compatible)
         torch.save(sar_encoder.state_dict(), SAVE_DIR / "sar_encoder.pth")
         torch.save(optical_encoder.state_dict(), SAVE_DIR / "optical_encoder.pth")
+        _atomic_torch_save({
+            "format_version": 1,
+            "completed_epoch": epoch + 1,
+            "sar_encoder": sar_encoder.state_dict(),
+            "optical_encoder": optical_encoder.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
+            "best_val_loss": best_val_loss,
+            "best_metrics": best_metrics,
+            "history": history,
+            "epochs_without_improvement": epochs_without_improvement,
+            "python_rng_state": random.getstate(),
+            "torch_rng_state": torch.get_rng_state(),
+            "cuda_rng_states": torch.cuda.get_rng_state_all() if DEVICE.type == "cuda" else [],
+        }, TRAINING_STATE_PATH)
 
         if (
             early_stopping_patience is not None
@@ -454,7 +515,8 @@ def train(
         json.dump(meta_report, f, indent=2)
 
     print("Training completed. Checkpoints and training history saved to saved_model/")
-    return best_metrics or {"train_loss": round(avg_train_loss, 4)}
+    final_train_loss = history[-1]["train_loss"] if history else 0.0
+    return best_metrics or {"train_loss": round(final_train_loss, 4)}
 
 
 if __name__ == "__main__":

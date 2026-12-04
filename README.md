@@ -107,6 +107,9 @@ python backend/train.py
 
 # Custom training hyperparameters
 python backend/train.py --epochs 15 --batch-size 64 --lr 1e-4 --val-split 0.2 --seed 42
+
+# Resume an interrupted run, training until a total of 15 epochs is reached
+python backend/train.py --epochs 15 --resume
 ```
 
 The script trains both encoders end-to-end using symmetric InfoNCE contrastive loss with modern ML pipeline optimizations:
@@ -114,6 +117,7 @@ The script trains both encoders end-to-end using symmetric InfoNCE contrastive l
 - **Cosine Annealing Scheduler**: Decays learning rate with a cosine curve (`CosineAnnealingLR`) down to `1e-6`.
 - **Validation Split & Best Checkpointing**: Evaluates validation loss and Recall@1/Recall@5 after each epoch, saving `best_sar_encoder.pth` and `best_optical_encoder.pth` whenever validation improves.
 - **Automatic Mixed Precision (AMP)**: Accelerates GPU training via `torch.amp.autocast` and `GradScaler`.
+- **Resumable training state**: Saves model, optimizer, scheduler, scaler, epoch, and random-number-generator state after each epoch to `saved_model/training_state.pth`. `--resume` restores this state, and `--epochs` is the target total epoch count.
 
 **Default training configuration**
 
