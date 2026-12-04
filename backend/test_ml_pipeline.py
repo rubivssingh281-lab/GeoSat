@@ -140,6 +140,19 @@ def test_eval_metrics_imperfect_retrieval():
     assert metrics["MeanRank"] == 2.0
 
 
+@pytest.mark.parametrize(
+    ("similarities", "k_values"),
+    [
+        (torch.ones(2, 3), (1,)),
+        (torch.tensor([[float("nan")]]), (1,)),
+        (torch.ones(2, 2), (0,)),
+    ],
+)
+def test_eval_metrics_reject_invalid_inputs(similarities, k_values):
+    with pytest.raises(ValueError):
+        compute_retrieval_metrics_from_sims(similarities, k_values=k_values)
+
+
 def test_batch_retrieval_endpoint(client):
     sar_dir, _ = get_data_dirs()
     sar_files = list_images(sar_dir)

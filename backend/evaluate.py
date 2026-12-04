@@ -48,6 +48,13 @@ def compute_retrieval_metrics_from_sims(
 
     Row i is the query; ground truth is column index i.
     """
+    if sim_matrix.ndim != 2 or sim_matrix.size(0) != sim_matrix.size(1):
+        raise ValueError("sim_matrix must be a square 2D tensor.")
+    if not torch.isfinite(sim_matrix).all():
+        raise ValueError("sim_matrix must contain only finite values.")
+    if any(not isinstance(k, int) or isinstance(k, bool) or k < 1 for k in k_values):
+        raise ValueError("k_values must contain positive integers.")
+
     num_queries = sim_matrix.size(0)
     if num_queries == 0:
         return {}
