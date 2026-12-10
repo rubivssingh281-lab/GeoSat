@@ -105,8 +105,8 @@ When Layout A directories are not found, the scripts automatically fall back to 
 # Standard training with validation split and data augmentation
 python backend/train.py
 
-# Custom training hyperparameters
-python backend/train.py --epochs 15 --batch-size 64 --lr 1e-4 --val-split 0.2 --seed 42
+# Custom training hyperparameters with linear LR warmup
+python backend/train.py --epochs 15 --batch-size 64 --lr 1e-4 --warmup-epochs 2 --val-split 0.2 --seed 42
 
 # Resume an interrupted run, training until a total of 15 epochs is reached
 python backend/train.py --epochs 15 --resume
@@ -114,7 +114,8 @@ python backend/train.py --epochs 15 --resume
 
 The script trains both encoders end-to-end using symmetric InfoNCE contrastive loss with modern ML pipeline optimizations:
 - **Satellite Data Augmentations**: Satellite imagery is reflection-invariant; random horizontal and vertical flips are applied during training.
-- **Cosine Annealing Scheduler**: Decays learning rate with a cosine curve (`CosineAnnealingLR`) down to `1e-6`.
+- **Cosine Annealing with Linear Warmup**: Optional `--warmup-epochs` linearly ramps up LR (`LinearLR`) before decaying smoothly via `CosineAnnealingLR` down to `1e-6`.
+- **Throughput Telemetry**: Logs `epoch_duration_sec` and `samples_per_sec` per epoch in `saved_model/training_history.json`.
 - **Validation Split & Best Checkpointing**: Evaluates validation loss and Recall@1/Recall@5 after each epoch, saving `best_sar_encoder.pth` and `best_optical_encoder.pth` whenever validation improves.
 - **Automatic Mixed Precision (AMP)**: Accelerates GPU training via `torch.amp.autocast` and `GradScaler`.
 - **Resumable training state**: Saves model, optimizer, scheduler, scaler, epoch, and random-number-generator state after each epoch to `saved_model/training_state.pth`. `--resume` restores this state, and `--epochs` is the target total epoch count.
@@ -142,15 +143,17 @@ Evaluate model retrieval accuracy across bidirectional matching (SAR $\to$ Optic
 # Run formal cross-modal evaluation on the dataset
 python backend/evaluate.py
 
-# Evaluate using best validation checkpoint with custom K cutoffs
-python backend/evaluate.py --use-best --k-values 1 5 10 --save-json saved_model/evaluation_report.json
+# Evaluate using best validation checkpoint with Test-Time Augmentation (TTA)
+python backend/evaluate.py --use-best --tta --k-values 1 5 10 --save-json saved_model/evaluation_report.json
 ```
 
-**Evaluated Metrics:**
+**Evaluated Metrics & Diagnostics:**
 - **Recall@K (R@1, R@5, R@10)**: Percentage of queries whose ground-truth counterpart appears within the top-$K$ matches.
 - **Mean Reciprocal Rank (MRR)**: Average reciprocal rank of the ground-truth target across all queries: $\frac{1}{N}\sum_{i=1}^N \frac{1}{\text{rank}_i}$.
 - **Mean Average Precision (mAP)**: Average precision score for cross-modal rankings.
 - **Median Rank (MedR)**: The median position of the target image across the entire archive.
+- **Test-Time Augmentation (`--tta`)**: Averages L2-normalized embeddings across original and horizontally flipped views.
+- **Hardest-Query Diagnostics**: Exports the top-5 lowest-ranked queries (`hardest_queries`) to `evaluation_report.json` for failure analysis.
 
 ---
 
@@ -202,10 +205,11 @@ The API runs at `http://127.0.0.1:5000` by default.
 | `GET` | `/api/health` | Health check and device info |
 | `GET` | `/api/status` | Dataset, model, cache status, and benchmark report |
 | `GET` | `/api/metrics` | In-process query counts, batch metrics, and latency |
+| `GET` | `/api/models/info` | Model backbone, parameter counts, and checkpoint metadata |
 | `GET` | `/api/images/<kind>` | List images (`sar` or `optical`) |
 | `GET` | `/api/image/<kind>/<filename>` | Serve an individual image |
-| `POST` | `/api/retrieve` | Single-query SAR-to-optical retrieval with optional `min_score` |
-| `POST` | `/api/retrieve/batch` | Parallel vectorized batch retrieval for multiple queries |
+| `POST` | `/api/retrieve` | Single-query SAR-to-optical retrieval with optional `min_score` and `tta` |
+| `POST` | `/api/retrieve/batch` | Parallel vectorized batch retrieval with optional `min_score` and `tta` |
 | `GET/POST`| `/api/cache/warmup` | Pre-load models and embeddings into memory cache |
 
 ### Retrieval request
