@@ -1,15 +1,16 @@
 {
-  "timestamp": "2026-12-04 14:57:25",
+  "timestamp": "2026-12-10 14:28:18",
   "evaluated_samples": 30,
   "device": "cpu",
-  "elapsed_sec": 1.5,
+  "use_tta": true,
+  "elapsed_sec": 1.56,
   "sar_to_optical": {
     "R@1": 3.33,
     "R@5": 16.67,
-    "R@10": 36.67,
-    "MRR": 0.1287,
-    "mAP": 0.1287,
-    "MeanRank": 15.4,
+    "R@10": 33.33,
+    "MRR": 0.1337,
+    "mAP": 0.1337,
+    "MeanRank": 15.37,
     "MedianRank": 15.0,
     "TotalQueries": 30
   },
@@ -17,8 +18,8 @@
     "R@1": 3.33,
     "R@5": 16.67,
     "R@10": 33.33,
-    "MRR": 0.1332,
-    "mAP": 0.1332,
+    "MRR": 0.1335,
+    "mAP": 0.1335,
     "MeanRank": 15.5,
     "MedianRank": 15.0,
     "TotalQueries": 30
@@ -26,16 +27,53 @@
   "mean_bidirectional": {
     "R@1": 3.33,
     "R@5": 16.67,
-    "R@10": 35.0,
-    "MRR": 0.131,
-    "mAP": 0.131
+    "R@10": 33.33,
+    "MRR": 0.1336,
+    "mAP": 0.1336
   },
   "embedding_diagnostics": {
-    "positive_mean_cosine": 0.8074,
-    "negative_mean_cosine": 0.8074,
+    "positive_mean_cosine": 0.8089,
+    "negative_mean_cosine": 0.8089,
     "contrastive_margin": 0.0,
-    "alignment_l2": 0.3852,
-    "sar_uniformity": -0.0019,
-    "optical_uniformity": -0.0019
-  }
+    "alignment_l2": 0.3821,
+    "sar_uniformity": -0.0011,
+    "optical_uniformity": -0.0009
+  },
+  "hardest_queries": [
+    {
+      "query": "ROIs1868_summer_s1_59_p1007.png",
+      "true_rank": 30,
+      "true_score": 0.8131,
+      "top1_predicted": "ROIs1868_summer_s1_59_p1017.png",
+      "top1_score": 0.8206
+    },
+    {
+      "query": "ROIs1868_summer_s1_59_p1003.png",
+      "true_rank": 29,
+      "true_score": 0.806,
+      "top1_predicted": "ROIs1868_summer_s1_59_p1017.png",
+      "top1_score": 0.8133
+    },
+    {
+      "query": "ROIs1868_summer_s1_59_p1009.png",
+      "true_rank": 26,
+      "true_score": 0.8073,
+      "top1_predicted": "ROIs1868_summer_s1_59_p1017.png",
+      "top1_score": 0.8141
+    },
+    {
+      "query": "ROIs1868_summer_s1_59_p102.png",
+      "true_rank": 26,
+      "true_score": 0.8064,
+      "top1_predicted": "ROIs1868_summer_s1_59_p1017.png",
+      "top1_score": 0.8133
+    },
+    {
+      "query": "ROIs1868_summer_s1_59_p1025.png",
+      "true_rank": 26,
+      "true_score": 0.8074,
+      "top1_predicted": "ROIs1868_summer_s1_59_p1017.png",
+      "top1_score": 0.8141
+    }
+  ]
 }

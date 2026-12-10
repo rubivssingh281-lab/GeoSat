@@ -128,6 +128,50 @@ def compute_embedding_diagnostics(
     }
 
 
+def encode_with_optional_tta(
+    encoder: Encoder,
+    batch_tensor: torch.Tensor,
+    use_tta: bool = False,
+) -> torch.Tensor:
+    """Encode image batch with optional horizontal-flip Test-Time Augmentation (TTA)."""
+    emb = encoder(batch_tensor)
+    if not use_tta:
+        return emb
+    flipped = torch.flip(batch_tensor, dims=[3])
+    emb_flip = encoder(flipped)
+    return F.normalize(emb + emb_flip, dim=1)
+
+
+def find_hardest_queries(
+    sim_matrix: torch.Tensor,
+    files: list[str],
+    top_n: int = 5,
+) -> list[dict[str, Any]]:
+    """Identify queries with the worst ground-truth rank for failure analysis."""
+    n = sim_matrix.size(0)
+    if n == 0 or not files:
+        return []
+
+    sorted_indices = torch.argsort(sim_matrix, dim=1, descending=True)
+    targets = torch.arange(n, device=sim_matrix.device).unsqueeze(1)
+    ranks = (sorted_indices == targets).nonzero(as_tuple=False)[:, 1] + 1
+
+    count = min(top_n, n)
+    worst_ranks, worst_indices = torch.topk(ranks, k=count, largest=True)
+
+    hardest: list[dict[str, Any]] = []
+    for rank_val, q_idx in zip(worst_ranks.tolist(), worst_indices.tolist()):
+        top1_idx = int(sorted_indices[q_idx, 0].item())
+        hardest.append({
+            "query": files[q_idx],
+            "true_rank": int(rank_val),
+            "true_score": round(float(sim_matrix[q_idx, q_idx].item()), 4),
+            "top1_predicted": files[top1_idx],
+            "top1_score": round(float(sim_matrix[q_idx, top1_idx].item()), 4),
+        })
+    return hardest
+
+
 def evaluate_cross_modal(
     sar_encoder: Encoder,
     optical_encoder: Encoder,
@@ -136,6 +180,7 @@ def evaluate_cross_modal(
     files: list[str],
     batch_size: int = 32,
     k_values: tuple[int, ...] = (1, 5, 10),
+    use_tta: bool = False,
 ) -> dict[str, Any]:
     """Encode all paired images and evaluate both SAR->Optical and Optical->SAR cross-modal performance."""
     sar_encoder.eval()
@@ -161,8 +206,8 @@ def evaluate_cross_modal(
             sar_batch = torch.stack(sar_tensors).to(DEVICE)
             opt_batch = torch.stack(opt_tensors).to(DEVICE)
 
-            all_sar_emb.append(sar_encoder(sar_batch).cpu())
-            all_opt_emb.append(optical_encoder(opt_batch).cpu())
+            all_sar_emb.append(encode_with_optional_tta(sar_encoder, sar_batch, use_tta=use_tta).cpu())
+            all_opt_emb.append(encode_with_optional_tta(optical_encoder, opt_batch, use_tta=use_tta).cpu())
 
     sar_embeddings = torch.cat(all_sar_emb, dim=0)  # (N, D)
     opt_embeddings = torch.cat(all_opt_emb, dim=0)  # (N, D)
@@ -173,6 +218,7 @@ def evaluate_cross_modal(
     sar_to_optical = compute_retrieval_metrics_from_sims(sims, k_values=k_values)
     optical_to_sar = compute_retrieval_metrics_from_sims(sims.T, k_values=k_values)
     diagnostics = compute_embedding_diagnostics(sar_embeddings, opt_embeddings)
+    hardest_queries = find_hardest_queries(sims, files, top_n=5)
 
     # Compute overall mean metrics
     mean_metrics: dict[str, Any] = {}
@@ -187,11 +233,13 @@ def evaluate_cross_modal(
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "evaluated_samples": len(files),
         "device": DEVICE.type,
+        "use_tta": use_tta,
         "elapsed_sec": elapsed_sec,
         "sar_to_optical": sar_to_optical,
         "optical_to_sar": optical_to_sar,
         "mean_bidirectional": mean_metrics,
         "embedding_diagnostics": diagnostics,
+        "hardest_queries": hardest_queries,
     }
 
 
@@ -200,6 +248,7 @@ def run_evaluation(
     use_best: bool = False,
     k_values: tuple[int, ...] = (1, 5, 10),
     save_json: Path | None = None,
+    use_tta: bool = False,
 ) -> dict[str, Any]:
     sar_dir, optical_dir = get_data_dirs()
 
@@ -236,7 +285,7 @@ def run_evaluation(
     load_model_weights(sar_encoder, sar_ckpt)
     load_model_weights(optical_encoder, opt_ckpt)
 
-    print(f"Evaluating {len(common_files)} cross-modal pairs on {DEVICE.type}...")
+    print(f"Evaluating {len(common_files)} cross-modal pairs on {DEVICE.type} (TTA={use_tta})...")
     report = evaluate_cross_modal(
         sar_encoder,
         optical_encoder,
@@ -244,6 +293,7 @@ def run_evaluation(
         optical_dir,
         common_files,
         k_values=k_values,
+        use_tta=use_tta,
     )
 
     s2o = report["sar_to_optical"]
@@ -284,6 +334,7 @@ if __name__ == "__main__":
     parser.add_argument("--use-best", action="store_true", help="Use best_*.pth checkpoint if available")
     parser.add_argument("--k-values", type=int, nargs="+", default=[1, 5, 10], help="Recall@K cutoffs")
     parser.add_argument("--save-json", type=Path, default=None, help="Output JSON benchmark path")
+    parser.add_argument("--tta", action="store_true", help="Enable horizontal-flip Test-Time Augmentation")
     args = parser.parse_args()
 
     run_evaluation(
@@ -291,4 +342,5 @@ if __name__ == "__main__":
         use_best=args.use_best,
         k_values=tuple(args.k_values),
         save_json=args.save_json,
+        use_tta=args.tta,
     )
