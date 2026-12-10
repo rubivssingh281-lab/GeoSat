@@ -285,6 +285,33 @@ def split_paired_files(
     return train_files, val_files
 
 
+def build_lr_scheduler(
+    optimizer: torch.optim.Optimizer,
+    epochs: int,
+    warmup_epochs: int = 0,
+) -> torch.optim.lr_scheduler.LRScheduler:
+    """Create CosineAnnealingLR with optional linear warmup phase."""
+    if warmup_epochs > 0 and epochs > 1:
+        effective_warmup = min(warmup_epochs, epochs - 1)
+        warmup = torch.optim.lr_scheduler.LinearLR(
+            optimizer,
+            start_factor=0.1,
+            end_factor=1.0,
+            total_iters=effective_warmup,
+        )
+        cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=max(1, epochs - effective_warmup),
+            eta_min=1e-6,
+        )
+        return torch.optim.lr_scheduler.SequentialLR(
+            optimizer,
+            schedulers=[warmup, cosine],
+            milestones=[effective_warmup],
+        )
+    return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=1e-6)
+
+
 def train(
     epochs: int = DEFAULT_EPOCHS,
     max_samples: int | None = MAX_TRAIN_SAMPLES,
@@ -297,6 +324,7 @@ def train(
     grad_clip: float = 1.0,
     early_stopping_patience: int | None = None,
     resume: bool = False,
+    warmup_epochs: int = 0,
 ) -> dict[str, float]:
     if epochs < 1:
         raise ValueError("epochs must be at least 1.")
@@ -314,6 +342,8 @@ def train(
         raise ValueError("val_split must be between 0 (inclusive) and 1 (exclusive).")
     if early_stopping_patience is not None and early_stopping_patience < 1:
         raise ValueError("early_stopping_patience must be at least 1 when provided.")
+    if warmup_epochs < 0:
+        raise ValueError("warmup_epochs must be non-negative.")
 
     set_random_seed(seed)
     sar_dir, optical_dir = get_data_dirs()
@@ -362,7 +392,7 @@ def train(
 
     params = list(sar_encoder.parameters()) + list(optical_encoder.parameters())
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
+    scheduler = build_lr_scheduler(optimizer, epochs=epochs, warmup_epochs=warmup_epochs)
 
     use_amp = DEVICE.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
@@ -407,14 +437,17 @@ def train(
                 print("Resume requested, but checkpoints not found. Starting from scratch.")
 
     for epoch in range(start_epoch, epochs):
+        epoch_started_at = time.perf_counter()
         sar_encoder.train()
         optical_encoder.train()
         total_loss = 0.0
+        samples_processed = 0
 
         pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}")
         for sar_imgs, optical_imgs, _ in pbar:
             sar_imgs = sar_imgs.to(DEVICE, non_blocking=PIN_MEMORY)
             optical_imgs = optical_imgs.to(DEVICE, non_blocking=PIN_MEMORY)
+            samples_processed += sar_imgs.size(0)
 
             optimizer.zero_grad(set_to_none=True)
 
@@ -435,11 +468,15 @@ def train(
 
         scheduler.step()
         avg_train_loss = total_loss / max(1, len(train_loader))
+        epoch_duration_sec = max(1e-6, time.perf_counter() - epoch_started_at)
+        samples_per_sec = samples_processed / epoch_duration_sec
 
         epoch_record = {
             "epoch": epoch + 1,
             "train_loss": round(avg_train_loss, 4),
             "lr": round(scheduler.get_last_lr()[0], 7),
+            "epoch_duration_sec": round(epoch_duration_sec, 2),
+            "samples_per_sec": round(samples_per_sec, 2),
         }
 
         # Validation evaluation
@@ -536,6 +573,7 @@ if __name__ == "__main__":
         default=None,
         help="Stop early if validation loss does not improve for N epochs",
     )
+    parser.add_argument("--warmup-epochs", type=int, default=0, help="Linear LR warmup epochs")
     parser.add_argument("--resume", action="store_true", help="Resume training from saved_model checkpoints")
     args = parser.parse_args()
 
@@ -555,6 +593,8 @@ if __name__ == "__main__":
         parser.error("--grad-clip must be non-negative")
     if args.early_stopping_patience is not None and args.early_stopping_patience < 1:
         parser.error("--early-stopping-patience must be at least 1")
+    if args.warmup_epochs < 0:
+        parser.error("--warmup-epochs must be non-negative")
 
     train(
         epochs=args.epochs,
@@ -568,4 +608,5 @@ if __name__ == "__main__":
         grad_clip=args.grad_clip,
         early_stopping_patience=args.early_stopping_patience,
         resume=args.resume,
+        warmup_epochs=args.warmup_epochs,
     )
