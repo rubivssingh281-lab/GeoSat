@@ -759,11 +759,27 @@ def score_to_percent(score: float | torch.Tensor) -> int:
     return max(0, min(100, round(float(score) * 100)))
 
 
+def _encode_sar_batch(
+    sar_encoder: Encoder,
+    tensor: torch.Tensor,
+    tta: bool = False,
+) -> torch.Tensor:
+    """Encode SAR tensor(s) with optional horizontal-flip Test-Time Augmentation."""
+    with torch.inference_mode():
+        emb = sar_encoder(tensor).to(dtype=torch.float32)
+        if tta:
+            flipped = torch.flip(tensor, dims=[3])
+            emb_flip = sar_encoder(flipped).to(dtype=torch.float32)
+            emb = emb + emb_flip
+        return F.normalize(emb, dim=1)
+
+
 def encode_query_image(
     sar_encoder: Encoder,
     sar_dir: Path,
     query_file: str | None = None,
     uploaded_file: Any = None,
+    tta: bool = False,
 ) -> tuple[str, torch.Tensor]:
     if uploaded_file is not None:
         raw_name = getattr(uploaded_file, "filename", None) or "uploaded_query"
@@ -798,9 +814,7 @@ def encode_query_image(
             raise ValueError(f"Query image '{query_file}' could not be decoded.") from exc
         query_name = query_file
 
-    with torch.inference_mode():
-        embedding = F.normalize(sar_encoder(tensor).to(dtype=torch.float32), dim=1)
-
+    embedding = _encode_sar_batch(sar_encoder, tensor, tta=tta)
     return query_name, embedding
 
 
@@ -811,6 +825,7 @@ def retrieve_matches(
     limit: int | None = DEFAULT_LIMIT,
     refresh_cache: bool = False,
     min_score: float | None = None,
+    tta: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     k = _parse_int(k, "k", min_value=1, max_value=MAX_TOP_K)
     limit = _parse_limit(limit)
@@ -832,6 +847,7 @@ def retrieve_matches(
         sar_dir,
         query_file=query_file,
         uploaded_file=uploaded_file,
+        tta=tta,
     )
 
     indexed_files, optical_embeddings = build_optical_database(
@@ -873,6 +889,7 @@ def retrieve_matches_batch(
     limit: int | None = DEFAULT_LIMIT,
     refresh_cache: bool = False,
     min_score: float | None = None,
+    tta: bool = False,
 ) -> list[dict[str, Any]]:
     """Execute parallel batch cross-modal retrieval across multiple query images."""
     if not query_files:
@@ -921,8 +938,8 @@ def retrieve_matches_batch(
             raise ValueError(f"Query image '{clean_name}' could not be decoded.") from exc
 
     batch_sar = torch.stack(query_tensors).to(DEVICE)
+    sar_embeddings = _encode_sar_batch(sar_encoder, batch_sar, tta=tta)
     with torch.inference_mode():
-        sar_embeddings = F.normalize(sar_encoder(batch_sar).to(dtype=torch.float32), dim=1)
         sim_matrix = torch.matmul(
             sar_embeddings,
             optical_embeddings.to(device=DEVICE, dtype=sar_embeddings.dtype).T,
@@ -1007,6 +1024,36 @@ def health():
 @app.route("/api/metrics", methods=["GET"])
 def metrics():
     return jsonify(metrics_snapshot())
+
+
+@app.route("/api/models/info", methods=["GET"])
+def models_info():
+    def _ckpt_summary(path: Path, encoder: Encoder | None) -> dict[str, Any]:
+        sig = _file_signature(path)
+        total_params = sum(p.numel() for p in encoder.parameters()) if encoder is not None else None
+        trainable_params = (
+            sum(p.numel() for p in encoder.parameters() if p.requires_grad)
+            if encoder is not None
+            else None
+        )
+        return {
+            "checkpoint": path.name,
+            "exists": path.exists(),
+            "size_bytes": sig[1] if sig is not None else None,
+            "loaded": encoder is not None,
+            "total_params": total_params,
+            "trainable_params": trainable_params,
+        }
+
+    return jsonify({
+        "backbone": "ResNet18",
+        "embedding_dimension": EMBEDDING_DIM,
+        "device": DEVICE.type,
+        "models_loaded": SAR_ENCODER is not None and OPTICAL_ENCODER is not None,
+        "tta_supported": True,
+        "sar_encoder": _ckpt_summary(SAR_MODEL, SAR_ENCODER),
+        "optical_encoder": _ckpt_summary(OPTICAL_MODEL, OPTICAL_ENCODER),
+    })
 
 
 @app.route("/api/status", methods=["GET"])
@@ -1181,6 +1228,7 @@ def retrieve():
         k = _parse_int(payload.get("k", DEFAULT_TOP_K), "k", min_value=1, max_value=MAX_TOP_K)
         limit = _parse_limit(payload.get("limit", DEFAULT_LIMIT))
         refresh_cache = _parse_bool(payload.get("refresh_cache", False), "refresh_cache")
+        tta = _parse_bool(payload.get("tta", False), "tta")
         min_score_val = payload.get("min_score")
         min_score = (
             _parse_float(min_score_val, "min_score", min_value=-1.0, max_value=1.0)
@@ -1199,6 +1247,7 @@ def retrieve():
             limit=limit,
             refresh_cache=refresh_cache,
             min_score=min_score,
+            tta=tta,
         )
     except (TypeError, ValueError) as exc:
         _record_query_result(success=False)
@@ -1222,6 +1271,7 @@ def retrieve():
         "query": query_name,
         "count": len(results),
         "results": results,
+        "tta": tta,
         "database_connected": True,
         "latency_ms": latency_ms,
     })
@@ -1258,6 +1308,7 @@ def retrieve_batch():
         k = _parse_int(payload.get("k", DEFAULT_TOP_K), "k", min_value=1, max_value=MAX_TOP_K)
         limit = _parse_limit(payload.get("limit", DEFAULT_LIMIT))
         refresh_cache = _parse_bool(payload.get("refresh_cache", False), "refresh_cache")
+        tta = _parse_bool(payload.get("tta", False), "tta")
 
         min_score_val = payload.get("min_score")
         min_score = (
@@ -1276,6 +1327,7 @@ def retrieve_batch():
             limit=limit,
             refresh_cache=refresh_cache,
             min_score=min_score,
+            tta=tta,
         )
     except (TypeError, ValueError) as exc:
         _record_query_result(success=False)
@@ -1294,6 +1346,7 @@ def retrieve_batch():
     return jsonify({
         "total_queries": len(batch_results),
         "results": batch_results,
+        "tta": tta,
         "database_connected": True,
         "latency_ms": latency_ms,
     })
