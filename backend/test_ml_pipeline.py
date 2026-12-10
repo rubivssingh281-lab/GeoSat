@@ -21,12 +21,17 @@ from flask_backend import (
 from train import (
     Encoder,
     SAROpticalDataset,
+    build_lr_scheduler,
     contrastive_loss,
     set_random_seed,
     split_paired_files,
     train,
 )
-from evaluate import compute_retrieval_metrics_from_sims
+from evaluate import (
+    compute_retrieval_metrics_from_sims,
+    encode_with_optional_tta,
+    find_hardest_queries,
+)
 
 
 @pytest.fixture
@@ -327,3 +332,79 @@ def test_status_endpoint_reports_batch_and_benchmark(client):
     assert data["batch_retrieval_supported"] is True
     assert data["max_batch_queries"] == 50
     assert "evaluation_benchmark" in data
+
+
+def test_build_lr_scheduler_with_linear_warmup():
+    param = torch.nn.Parameter(torch.ones(2, 2))
+    optimizer = torch.optim.AdamW([param], lr=1e-3)
+    scheduler = build_lr_scheduler(optimizer, epochs=5, warmup_epochs=2)
+
+    lrs = []
+    for _ in range(5):
+        lrs.append(optimizer.param_groups[0]["lr"])
+        optimizer.step()
+        scheduler.step()
+
+    # Warmup starts at 0.1 * lr (1e-4), rises to peak (1e-3), then decays via cosine
+    assert lrs[0] == pytest.approx(1e-4, rel=1e-3)
+    assert lrs[2] > lrs[0]
+    assert lrs[-1] < lrs[2]
+
+    with pytest.raises(ValueError, match="warmup_epochs"):
+        train(epochs=1, warmup_epochs=-1)
+
+
+def test_tta_encoding_and_hardest_queries_diagnostics():
+    encoder = Encoder(embedding_dim=16).eval()
+    batch = torch.randn(3, 3, 224, 224)
+
+    with torch.inference_mode():
+        emb_plain = encode_with_optional_tta(encoder, batch, use_tta=False)
+        emb_tta = encode_with_optional_tta(encoder, batch, use_tta=True)
+
+    assert emb_tta.shape == emb_plain.shape == (3, 16)
+    norms = torch.norm(emb_tta, dim=1)
+    assert torch.allclose(norms, torch.ones(3), atol=1e-5)
+
+    sims = torch.tensor([
+        [0.9, 0.2, 0.1],  # rank 1
+        [0.8, 0.5, 0.9],  # rank 3 (hardest)
+        [0.9, 0.8, 0.7],  # rank 3 (hardest)
+    ])
+    hardest = find_hardest_queries(sims, ["q0.png", "q1.png", "q2.png"], top_n=2)
+    assert len(hardest) == 2
+    assert hardest[0]["true_rank"] == 3
+    assert hardest[0]["top1_predicted"] in {"q0.png", "q2.png"}
+
+
+def test_retrieve_with_tta_and_models_info_endpoint(client):
+    sar_dir, _ = get_data_dirs()
+    sar_files = list_images(sar_dir)
+    assert len(sar_files) >= 1
+    query = sar_files[0]
+
+    res = client.post("/api/retrieve", json={"query_file": query, "k": 3, "tta": True})
+    assert res.status_code == 200
+    data = res.get_json()
+    assert data["tta"] is True
+    assert data["count"] == 3
+
+    batch_res = client.post(
+        "/api/retrieve/batch",
+        json={"queries": [query], "k": 2, "limit": 30, "tta": True},
+    )
+    assert batch_res.status_code == 200
+    assert batch_res.get_json()["tta"] is True
+
+    bad_tta = client.post("/api/retrieve", json={"query_file": query, "tta": "invalid"})
+    assert bad_tta.status_code == 400
+
+    info_res = client.get("/api/models/info")
+    assert info_res.status_code == 200
+    info = info_res.get_json()
+    assert info["backbone"] == "ResNet18"
+    assert info["embedding_dimension"] == 256
+    assert info["tta_supported"] is True
+    assert info["models_loaded"] is True
+    assert info["sar_encoder"]["total_params"] > 0
+    assert info["optical_encoder"]["total_params"] > 0
