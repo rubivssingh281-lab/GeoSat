@@ -6,12 +6,13 @@ import threading
 import time
 import uuid
 from collections import deque
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn.functional as F
-from flask import Flask, jsonify, request, send_file
+from flask import Flask, g, jsonify, request, send_file
 from PIL import Image, UnidentifiedImageError
 from torchvision import transforms
 
@@ -168,6 +169,45 @@ def _authenticate_request() -> dict[str, Any]:
     return TOKEN_MANAGER.verify_token(token)
 
 
+def require_auth(roles: tuple[str, ...] | None = None):
+    """Decorator enforcing bearer-token authentication and optional role-based access control."""
+
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            client_ip = SlidingWindowRateLimiter.get_client_ip()
+            req_id = getattr(request, "request_id", None)
+            try:
+                claims = _authenticate_request()
+            except TokenError as exc:
+                SECURITY_AUDIT.record(
+                    "AUTH_DENIED",
+                    client_ip=client_ip,
+                    request_id=req_id,
+                    detail=f"path={request.path};reason={exc}",
+                )
+                resp = problem_response(401, "Unauthorized", str(exc))
+                resp.headers["WWW-Authenticate"] = 'Bearer realm="GeoSat"'
+                return resp
+
+            if roles is not None and claims.get("role") not in roles:
+                SECURITY_AUDIT.record(
+                    "AUTH_FORBIDDEN",
+                    username=claims.get("sub"),
+                    client_ip=client_ip,
+                    request_id=req_id,
+                    detail=f"path={request.path};role={claims.get('role')}",
+                )
+                return problem_response(403, "Forbidden", "Insufficient permissions for this resource.")
+
+            g.current_user = claims
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
 TRANSFORM_SAR = transforms.Compose([
     transforms.Resize((224, 224)),
     transforms.Grayscale(num_output_channels=3),
@@ -247,6 +287,12 @@ def apply_security_and_cors_headers(response):
         "accelerometer=(), camera=(), geolocation=(), gyroscope=(), "
         "magnetometer=(), microphone=(), payment=(), usb=()"
     )
+    response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+
+    if request.path.startswith("/api/auth/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+        response.headers["Pragma"] = "no-cache"
 
     # CORS Origin Validation
     origin = request.headers.get("Origin")
@@ -1230,6 +1276,19 @@ def auth_me():
     })
 
 
+@app.route("/api/auth/audit", methods=["GET"])
+@require_auth(roles=("admin",))
+def auth_audit():
+    try:
+        limit_arg = request.args.get("limit")
+        limit = _parse_int(limit_arg, "limit", min_value=1, max_value=200) if limit_arg else 50
+    except ValueError as exc:
+        return problem_response(400, "Bad Request", str(exc))
+
+    events = SECURITY_AUDIT.recent(limit=limit)
+    return jsonify({"count": len(events), "events": events})
+
+
 @app.route("/api/models/info", methods=["GET"])
 def models_info():
     def _ckpt_summary(path: Path, encoder: Encoder | None) -> dict[str, Any]:
@@ -1313,6 +1372,7 @@ def cache_warmup():
 
 
 @app.route("/api/cache/invalidate", methods=["POST"])
+@require_auth()
 def cache_invalidate():
     payload = request.get_json(silent=True) if request.is_json else {}
     if payload is None:
