@@ -35,6 +35,7 @@ GeoSat trains two ResNet18-based encoder networks — one for SAR imagery and on
 │   │   ├── optical_files.txt
 │   │   └── optical_cache.json
 │   ├── flask_backend.py              # REST API server (port 5000)
+│   ├── auth.py                       # Scrypt auth store, HMAC tokens & lockout guard
 │   ├── train.py                      # Dual-encoder contrastive training
 │   ├── evaluate.py                   # Formal cross-modal retrieval evaluation (Recall@K, MRR)
 │   ├── test_retrieval.py             # CLI retrieval evaluation script
@@ -346,6 +347,13 @@ Every response includes hardened HTTP defense headers:
 
 ### 7. Frontend DOM XSS Protection
 - The frontend strictly sanitizes all search result image URLs, allowing only internal relative paths and explicit `http:`/`https:` web protocols, neutralizing `javascript:` or `data:` protocol injection.
+
+### 8. Authentication, Session Management & RBAC (`auth.py`)
+- **Memory-Hard Password Hashing**: Passwords are hashed using `hashlib.scrypt` (`N=16384, r=8, p=1`) with unique 16-byte CSPRNG salts and constant-time `hmac.compare_digest` verification.
+- **Signed Bearer Tokens & Server-Side Revocation**: `POST /api/auth/register` and `POST /api/auth/login` issue HMAC-SHA256 signed tokens (`GEOSAT_AUTH_SECRET` or ephemeral CSPRNG secret). `POST /api/auth/logout` revokes tokens server-side (`jti` tracking).
+- **Brute-Force Login Lockout**: `LoginAttemptTracker` locks `(username, ip)` for 5 minutes after 5 consecutive failed logins, returning HTTP `429` with `Retry-After`.
+- **RBAC & Protected Endpoints**: `POST /api/cache/invalidate` requires a valid Bearer token; `GET /api/auth/audit` requires `admin` role (`403 Forbidden` otherwise). All `/api/auth/*` responses include `Cache-Control: no-store`.
+- **Frontend Session UI**: Built-in Sign In / Create Account modal storing tokens in `sessionStorage` and sending `Authorization: Bearer <token>` on API calls.
 
 ---
 
