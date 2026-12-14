@@ -2,6 +2,14 @@ import io
 from pathlib import Path
 import pytest
 
+import flask_backend as backend
+from auth import (
+    TokenError,
+    TokenManager,
+    UserStore,
+    hash_password,
+    verify_password,
+)
 from flask_backend import (
     app,
     get_data_dirs,
@@ -159,3 +167,141 @@ def test_safe_torch_load_weights_only(monkeypatch):
         safe_torch_load(weights_path, map_location="cpu")
         assert len(calls) > 0
         assert calls[-1].get("weights_only") is True
+
+
+@pytest.fixture
+def isolated_auth(tmp_path, monkeypatch):
+    store = UserStore(tmp_path / "test_auth.db")
+    tokens = TokenManager(secret="unit-test-secret-key-32bytes-minimum", ttl_seconds=600)
+    monkeypatch.setattr(backend, "USER_STORE", store)
+    monkeypatch.setattr(backend, "TOKEN_MANAGER", tokens)
+    backend.LOGIN_TRACKER.reset()
+    backend.RATE_LIMITER.reset()
+    return store, tokens
+
+
+def test_scrypt_password_hashing_and_verification():
+    pw = "GeoSatPass2026!"
+    h1 = hash_password(pw)
+    h2 = hash_password(pw)
+
+    assert h1.startswith("scrypt$")
+    assert h1 != h2  # unique CSPRNG salt per hash
+    assert verify_password(pw, h1) is True
+    assert verify_password("WrongPass2026!", h1) is False
+    assert verify_password(pw, "malformed-hash") is False
+
+
+def test_token_signing_tamper_detection_and_revocation():
+    tm = TokenManager(secret="test-signing-secret", ttl_seconds=300)
+    token, exp = tm.issue_token("analyst_01", role="analyst")
+    claims = tm.verify_token(token)
+    assert claims["sub"] == "analyst_01"
+    assert claims["role"] == "analyst"
+
+    # Tampered signature must fail
+    header, payload, sig = token.split(".")
+    tampered = f"{header}.{payload}.{'A' * len(sig)}"
+    with pytest.raises(TokenError):
+        tm.verify_token(tampered)
+
+    # Revoked token must fail
+    tm.revoke_token(claims["jti"], exp)
+    with pytest.raises(TokenError, match="revoked"):
+        tm.verify_token(token)
+
+
+def test_auth_register_login_me_and_logout_flow(client, isolated_auth):
+    # Reject weak password and SQLi username
+    weak = client.post("/api/auth/register", json={"username": "analyst_01", "password": "short"})
+    assert weak.status_code == 400
+
+    sqli = client.post(
+        "/api/auth/register",
+        json={"username": "admin' OR '1'='1", "password": "ValidPassword1"},
+    )
+    assert sqli.status_code == 400
+
+    # Valid registration
+    reg = client.post(
+        "/api/auth/register",
+        json={"username": "analyst_01", "password": "ValidPassword1"},
+    )
+    assert reg.status_code == 201
+    assert "no-store" in reg.headers.get("Cache-Control", "")
+    reg_data = reg.get_json()
+    assert reg_data["user"]["username"] == "analyst_01"
+    assert reg_data["user"]["role"] == "analyst"
+    token = reg_data["access_token"]
+
+    # Duplicate username rejected with 409
+    dup = client.post(
+        "/api/auth/register",
+        json={"username": "analyst_01", "password": "ValidPassword1"},
+    )
+    assert dup.status_code == 409
+
+    # /api/auth/me succeeds with Bearer token
+    me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 200
+    assert me.get_json()["username"] == "analyst_01"
+
+    # Logout revokes token
+    out = client.post("/api/auth/logout", headers={"Authorization": f"Bearer {token}"})
+    assert out.status_code == 200
+
+    me_after = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me_after.status_code == 401
+
+
+def test_login_brute_force_lockout_and_rbac_protection(client, isolated_auth):
+    store, tokens = isolated_auth
+    store.register_user("analyst_02", "StrongPass99", role="analyst")
+    store.register_user("sec_admin", "AdminPass99!", role="admin")
+
+    # 5 failed login attempts trigger temporary lockout (429 + Retry-After)
+    for idx in range(5):
+        res = client.post(
+            "/api/auth/login",
+            json={"username": "analyst_02", "password": "WrongPassword1"},
+        )
+        if idx < 4:
+            assert res.status_code == 401
+        else:
+            assert res.status_code == 429
+            assert "Retry-After" in res.headers
+
+    # Even valid password is blocked while locked out
+    locked = client.post(
+        "/api/auth/login",
+        json={"username": "analyst_02", "password": "StrongPass99"},
+    )
+    assert locked.status_code == 429
+
+    # Protected cache invalidation requires authentication
+    unauth_inv = client.post("/api/cache/invalidate", json={})
+    assert unauth_inv.status_code == 401
+    assert "application/problem+json" in unauth_inv.headers.get("Content-Type", "")
+
+    analyst_token, _ = tokens.issue_token("analyst_02", role="analyst")
+    auth_inv = client.post(
+        "/api/cache/invalidate",
+        headers={"Authorization": f"Bearer {analyst_token}"},
+        json={},
+    )
+    assert auth_inv.status_code == 200
+
+    # Admin audit log denies analyst (403) and allows admin (200)
+    forbidden = client.get(
+        "/api/auth/audit",
+        headers={"Authorization": f"Bearer {analyst_token}"},
+    )
+    assert forbidden.status_code == 403
+
+    admin_token, _ = tokens.issue_token("sec_admin", role="admin")
+    allowed = client.get(
+        "/api/auth/audit",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert allowed.status_code == 200
+    assert allowed.get_json()["count"] >= 1
