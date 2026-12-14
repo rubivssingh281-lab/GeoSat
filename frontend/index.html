@@ -31,8 +31,15 @@
                 <button class="nav-btn" data-page="dash"><i class="ti ti-chart-bar" aria-hidden="true"></i> Dashboard</button>
             </div>
             <div class="sidebar-footer">
-                <div class="status-dot"></div>
-                <span class="status-text">Index online · 2.4M</span>
+                <div class="auth-status-row" id="authStatusRow">
+                    <button class="auth-trigger-btn" id="openAuthBtn" type="button">
+                        <i class="ti ti-lock" aria-hidden="true"></i> Sign in
+                    </button>
+                </div>
+                <div class="footer-status-line">
+                    <div class="status-dot"></div>
+                    <span class="status-text">Index online · 2.4M</span>
+                </div>
             </div>
         </nav>
 
@@ -251,6 +258,32 @@
             </div>
 
         </main>
+    </div>
+</div>
+
+<!-- ===== AUTHENTICATION MODAL ===== -->
+<div class="auth-modal-backdrop" id="authModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="auth-modal-card">
+        <div class="auth-modal-header">
+            <h3 id="authModalTitle"><i class="ti ti-shield-lock" aria-hidden="true"></i> GeoSat Account</h3>
+            <button type="button" class="auth-close-btn" id="closeAuthBtn" aria-label="Close">&times;</button>
+        </div>
+        <div class="auth-mode-tabs">
+            <button type="button" class="auth-mode-tab active" data-auth-mode="login">Sign in</button>
+            <button type="button" class="auth-mode-tab" data-auth-mode="register">Create account</button>
+        </div>
+        <form id="authForm" class="auth-form">
+            <div class="auth-field">
+                <label for="authUsername">Username</label>
+                <input id="authUsername" type="text" autocomplete="username" minlength="3" maxlength="32" placeholder="analyst_01" required />
+            </div>
+            <div class="auth-field">
+                <label for="authPassword">Password</label>
+                <input id="authPassword" type="password" autocomplete="current-password" minlength="8" maxlength="128" placeholder="Min 8 chars (letters + digits)" required />
+            </div>
+            <div class="auth-error" id="authError" style="display:none;"></div>
+            <button type="submit" class="auth-submit-btn" id="authSubmitBtn">Sign in</button>
+        </form>
     </div>
 </div>
 

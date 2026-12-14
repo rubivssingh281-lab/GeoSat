@@ -217,6 +217,7 @@
             const timeout = setTimeout(() => controller.abort(), 120000);
             const response = await fetch(`${API_BASE}/api/retrieve`, {
                 method: 'POST',
+                headers: getAuthHeaders(),
                 body: formData,
                 signal: controller.signal
             });
@@ -492,13 +493,157 @@
     });
 
     // ============================================================
+                        // Authentication & Session
+
+    const AUTH_STORAGE_KEY = 'geosat_auth_token';
+    let authMode = 'login';
+    let currentUser = null;
+
+    const authStatusRow = document.getElementById('authStatusRow');
+    const authModal = document.getElementById('authModal');
+    const closeAuthBtn = document.getElementById('closeAuthBtn');
+    const authForm = document.getElementById('authForm');
+    const authUsername = document.getElementById('authUsername');
+    const authPassword = document.getElementById('authPassword');
+    const authError = document.getElementById('authError');
+    const authSubmitBtn = document.getElementById('authSubmitBtn');
+
+    function getAuthToken() {
+        return sessionStorage.getItem(AUTH_STORAGE_KEY) || '';
+    }
+
+    function getAuthHeaders(extra = {}) {
+        const token = getAuthToken();
+        const headers = { ...extra };
+        if (token) {
+            headers['Authorization'] = `Bearer ${token}`;
+        }
+        return headers;
+    }
+
+    function renderAuthStatus() {
+        if (!authStatusRow) return;
+        if (currentUser) {
+            authStatusRow.innerHTML = `
+                <div class="auth-user-pill">
+                    <span class="auth-user-name" title="${escapeHtml(currentUser.username)} (${escapeHtml(currentUser.role)})">
+                        <i class="ti ti-user-check" aria-hidden="true"></i> ${escapeHtml(currentUser.username)}
+                    </span>
+                    <button class="auth-logout-btn" id="logoutBtn" type="button">Sign out</button>
+                </div>
+            `;
+            document.getElementById('logoutBtn')?.addEventListener('click', handleLogout);
+        } else {
+            authStatusRow.innerHTML = `
+                <button class="auth-trigger-btn" id="openAuthBtn" type="button">
+                    <i class="ti ti-lock" aria-hidden="true"></i> Sign in
+                </button>
+            `;
+            document.getElementById('openAuthBtn')?.addEventListener('click', () => openAuthModal('login'));
+        }
+    }
+
+    function openAuthModal(mode = 'login') {
+        authMode = mode;
+        document.querySelectorAll('.auth-mode-tab').forEach(tab => {
+            tab.classList.toggle('active', tab.dataset.authMode === mode);
+        });
+        authPassword.setAttribute('autocomplete', mode === 'register' ? 'new-password' : 'current-password');
+        authSubmitBtn.textContent = mode === 'register' ? 'Create account' : 'Sign in';
+        authError.style.display = 'none';
+        authError.textContent = '';
+        authModal.style.display = 'flex';
+        authUsername.focus();
+    }
+
+    function closeAuthModal() {
+        if (authModal) authModal.style.display = 'none';
+    }
+
+    document.querySelectorAll('.auth-mode-tab').forEach(tab => {
+        tab.addEventListener('click', () => openAuthModal(tab.dataset.authMode || 'login'));
+    });
+    closeAuthBtn?.addEventListener('click', closeAuthModal);
+    authModal?.addEventListener('click', (e) => {
+        if (e.target === authModal) closeAuthModal();
+    });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && authModal && authModal.style.display === 'flex') {
+            closeAuthModal();
+        }
+    });
+
+    authForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        authError.style.display = 'none';
+        authSubmitBtn.disabled = true;
+        const endpoint = authMode === 'register' ? '/api/auth/register' : '/api/auth/login';
+
+        try {
+            const response = await fetch(`${API_BASE}${endpoint}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    username: authUsername.value.trim(),
+                    password: authPassword.value,
+                }),
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                throw new Error(data.error || `Authentication failed (HTTP ${response.status})`);
+            }
+            sessionStorage.setItem(AUTH_STORAGE_KEY, data.access_token);
+            currentUser = data.user;
+            authPassword.value = '';
+            renderAuthStatus();
+            closeAuthModal();
+        } catch (err) {
+            authError.textContent = err.message;
+            authError.style.display = 'block';
+        } finally {
+            authSubmitBtn.disabled = false;
+        }
+    });
+
+    async function handleLogout() {
+        const token = getAuthToken();
+        if (token) {
+            await fetch(`${API_BASE}/api/auth/logout`, {
+                method: 'POST',
+                headers: getAuthHeaders(),
+            }).catch(() => {});
+        }
+        sessionStorage.removeItem(AUTH_STORAGE_KEY);
+        currentUser = null;
+        renderAuthStatus();
+    }
+
+    async function checkAuthSession() {
+        const token = getAuthToken();
+        if (!token) {
+            renderAuthStatus();
+            return;
+        }
+        try {
+            const response = await fetch(`${API_BASE}/api/auth/me`, {
+                headers: getAuthHeaders(),
+            });
+            if (!response.ok) throw new Error('Session expired');
+            currentUser = await response.json();
+        } catch {
+            sessionStorage.removeItem(AUTH_STORAGE_KEY);
+            currentUser = null;
+        }
+        renderAuthStatus();
+    }
+
+    // ============================================================
                                  // INIT
 
     renderLog();
     // Set initial results page to empty
     cardGrid.innerHTML = `<div class="result-card" style="grid-column:1/-1;padding:30px;text-align:center;color:var(--color-text-tertiary);">Submit a search to see results.</div>`;
-    // Fetch dashboard on first load? We'll do it when dashboard is clicked.
-    // But we can also fetch on load.
+    checkAuthSession();
     fetchDashboardStatus();
     // Ensure correct active page: search is active.
     document.querySelector('.nav-btn.active')?.classList.remove('active');
