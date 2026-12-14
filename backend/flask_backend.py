@@ -15,6 +15,14 @@ from flask import Flask, jsonify, request, send_file
 from PIL import Image, UnidentifiedImageError
 from torchvision import transforms
 
+from auth import (
+    LoginAttemptTracker,
+    SecurityAuditLog,
+    TokenError,
+    TokenManager,
+    UserExistsError,
+    UserStore,
+)
 from train import Encoder, get_device
 
 
@@ -134,6 +142,30 @@ class SlidingWindowRateLimiter:
 
 RATE_LIMIT_PER_MINUTE = max(0, int(os.environ.get("GEOSAT_RATE_LIMIT_PER_MINUTE", 60)))
 RATE_LIMITER = SlidingWindowRateLimiter(requests_per_minute=RATE_LIMIT_PER_MINUTE)
+
+AUTH_DB_PATH = Path(os.environ.get("GEOSAT_AUTH_DB", str(BASE_DIR / "geosat_auth.db")))
+AUTH_TOKEN_TTL = max(60, int(os.environ.get("GEOSAT_AUTH_TTL_SECONDS", 3600)))
+USER_STORE = UserStore(AUTH_DB_PATH)
+TOKEN_MANAGER = TokenManager(ttl_seconds=AUTH_TOKEN_TTL)
+LOGIN_TRACKER = LoginAttemptTracker(max_attempts=5, window_seconds=300.0, lockout_seconds=300.0)
+SECURITY_AUDIT = SecurityAuditLog()
+
+
+def _extract_bearer_token() -> str | None:
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header:
+        return None
+    parts = auth_header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise TokenError("Authorization header must use Bearer scheme.")
+    return parts[1].strip()
+
+
+def _authenticate_request() -> dict[str, Any]:
+    token = _extract_bearer_token()
+    if not token:
+        raise TokenError("Authentication required.")
+    return TOKEN_MANAGER.verify_token(token)
 
 
 TRANSFORM_SAR = transforms.Compose([
@@ -1024,6 +1056,178 @@ def health():
 @app.route("/api/metrics", methods=["GET"])
 def metrics():
     return jsonify(metrics_snapshot())
+
+
+@app.route("/api/auth/register", methods=["POST", "OPTIONS"])
+def auth_register():
+    if request.method == "OPTIONS":
+        return jsonify({"status": "ok"})
+
+    allowed, retry_after = RATE_LIMITER.is_allowed()
+    if not allowed:
+        resp = problem_response(
+            429,
+            "Too Many Requests",
+            "Too many requests. Please slow down.",
+            retry_after=retry_after,
+        )
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+
+    if not request.is_json:
+        return problem_response(400, "Bad Request", "Request body must be JSON.")
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return problem_response(400, "Bad Request", "Request JSON body must be an object.")
+
+    username = payload.get("username")
+    password = payload.get("password")
+    client_ip = SlidingWindowRateLimiter.get_client_ip()
+    req_id = getattr(request, "request_id", None)
+
+    try:
+        user = USER_STORE.register_user(username=username, password=password, role="analyst")
+    except UserExistsError as exc:
+        return problem_response(409, "Conflict", str(exc))
+    except ValueError as exc:
+        return problem_response(400, "Bad Request", str(exc))
+
+    token, exp = TOKEN_MANAGER.issue_token(user["username"], role=user["role"])
+    SECURITY_AUDIT.record(
+        "REGISTER",
+        username=user["username"],
+        client_ip=client_ip,
+        request_id=req_id,
+        detail="role=analyst",
+    )
+
+    return jsonify({
+        "access_token": token,
+        "token_type": "Bearer",
+        "expires_in": TOKEN_MANAGER.ttl_seconds,
+        "expires_at": exp,
+        "user": {
+            "username": user["username"],
+            "role": user["role"],
+        },
+    }), 201
+
+
+@app.route("/api/auth/login", methods=["POST", "OPTIONS"])
+def auth_login():
+    if request.method == "OPTIONS":
+        return jsonify({"status": "ok"})
+
+    if not request.is_json:
+        return problem_response(400, "Bad Request", "Request body must be JSON.")
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return problem_response(400, "Bad Request", "Request JSON body must be an object.")
+
+    raw_username = payload.get("username")
+    raw_password = payload.get("password")
+    if not isinstance(raw_username, str) or not isinstance(raw_password, str):
+        return problem_response(400, "Bad Request", "username and password must be strings.")
+
+    username_clean = raw_username.strip()
+    if not username_clean or not raw_password:
+        return problem_response(400, "Bad Request", "username and password are required.")
+
+    client_ip = SlidingWindowRateLimiter.get_client_ip()
+    req_id = getattr(request, "request_id", None)
+
+    allowed, retry_after = LOGIN_TRACKER.check_allowed(username_clean, client_ip)
+    if not allowed:
+        SECURITY_AUDIT.record(
+            "LOGIN_LOCKED",
+            username=username_clean,
+            client_ip=client_ip,
+            request_id=req_id,
+            detail=f"retry_after={retry_after}s",
+        )
+        resp = problem_response(
+            429,
+            "Too Many Requests",
+            "Account temporarily locked due to repeated failed login attempts.",
+            retry_after=retry_after,
+        )
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+
+    user = USER_STORE.authenticate_user(username_clean, raw_password)
+    if user is None:
+        now_locked, lock_retry = LOGIN_TRACKER.record_failure(username_clean, client_ip)
+        SECURITY_AUDIT.record(
+            "LOGIN_FAILED",
+            username=username_clean,
+            client_ip=client_ip,
+            request_id=req_id,
+            detail="invalid_credentials" + (";locked" if now_locked else ""),
+        )
+        if now_locked:
+            resp = problem_response(
+                429,
+                "Too Many Requests",
+                "Too many failed login attempts. Account temporarily locked.",
+                retry_after=lock_retry,
+            )
+            resp.headers["Retry-After"] = str(lock_retry)
+            return resp
+        return problem_response(401, "Unauthorized", "Invalid username or password.")
+
+    LOGIN_TRACKER.record_success(user["username"], client_ip)
+    token, exp = TOKEN_MANAGER.issue_token(user["username"], role=user["role"])
+    SECURITY_AUDIT.record(
+        "LOGIN_SUCCESS",
+        username=user["username"],
+        client_ip=client_ip,
+        request_id=req_id,
+    )
+
+    return jsonify({
+        "access_token": token,
+        "token_type": "Bearer",
+        "expires_in": TOKEN_MANAGER.ttl_seconds,
+        "expires_at": exp,
+        "user": {
+            "username": user["username"],
+            "role": user["role"],
+        },
+    })
+
+
+@app.route("/api/auth/logout", methods=["POST", "OPTIONS"])
+def auth_logout():
+    if request.method == "OPTIONS":
+        return jsonify({"status": "ok"})
+
+    try:
+        claims = _authenticate_request()
+    except TokenError as exc:
+        return problem_response(401, "Unauthorized", str(exc))
+
+    TOKEN_MANAGER.revoke_token(claims["jti"], int(claims["exp"]))
+    SECURITY_AUDIT.record(
+        "LOGOUT",
+        username=claims.get("sub"),
+        client_ip=SlidingWindowRateLimiter.get_client_ip(),
+        request_id=getattr(request, "request_id", None),
+    )
+    return jsonify({"status": "logged_out"})
+
+
+@app.route("/api/auth/me", methods=["GET"])
+def auth_me():
+    try:
+        claims = _authenticate_request()
+    except TokenError as exc:
+        return problem_response(401, "Unauthorized", str(exc))
+
+    return jsonify({
+        "username": claims.get("sub"),
+        "role": claims.get("role"),
+        "expires_at": claims.get("exp"),
+    })
 
 
 @app.route("/api/models/info", methods=["GET"])
