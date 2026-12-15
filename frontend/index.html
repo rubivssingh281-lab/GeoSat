@@ -154,8 +154,13 @@
                         <div class="results-meta" id="resultsMeta">Waiting for a query...</div>
                     </div>
                     <div class="results-actions">
-                        <button class="btn-sm">Score ▾</button>
-                        <button class="btn-sm"><i class="ti ti-layout-grid" aria-hidden="true"></i></button>
+                        <input type="text" id="resultsFilterInput" class="results-filter-input" placeholder="Filter filenames..." aria-label="Filter result filenames" />
+                        <select id="resultsSortSelect" class="btn-sm results-sort-select" aria-label="Sort results">
+                            <option value="score-desc">Score: High → Low</option>
+                            <option value="score-asc">Score: Low → High</option>
+                            <option value="name-asc">Name: A → Z</option>
+                        </select>
+                        <button type="button" class="btn-sm" id="toggleLayoutBtn" title="Toggle grid/list view"><i class="ti ti-layout-grid" aria-hidden="true"></i></button>
                     </div>
                 </div>
 
@@ -167,23 +172,37 @@
 
             <!-- Page 3: Image Viewer -->
             <div class="page" id="page-viewer">
-                <button class="btn-back" onclick="navigateTo('results')">
-                    <i class="ti ti-arrow-left" aria-hidden="true"></i> Back to results
-                </button>
+                <div class="viewer-topbar">
+                    <button class="btn-back" onclick="navigateTo('results')">
+                        <i class="ti ti-arrow-left" aria-hidden="true"></i> Back to results
+                    </button>
+                    <div class="viewer-nav-group">
+                        <button type="button" class="btn-sm" id="prevResultBtn"><i class="ti ti-chevron-left" aria-hidden="true"></i> Prev</button>
+                        <span class="viewer-index-pill" id="viewerIndexPill">—</span>
+                        <button type="button" class="btn-sm" id="nextResultBtn">Next <i class="ti ti-chevron-right" aria-hidden="true"></i></button>
+                        <button type="button" class="btn-sm" id="compareToggleBtn"><i class="ti ti-columns" aria-hidden="true"></i> Compare SAR</button>
+                    </div>
+                </div>
 
                 <div class="viewer-layout">
                     <div class="viewer-image-area">
-                        <div id="vw-thumb" class="viewer-thumb">
-                            <div class="viewer-badge sensor" id="vw-sensor-badge">—</div>
-                            <div class="viewer-badge date" id="vw-date-badge">—</div>
-                            <div class="viewer-placeholder"><i class="ti ti-crosshair" aria-hidden="true"></i></div>
-                            <!-- Actual image loaded dynamically -->
-                            <img id="vw-image" style="width:100%;height:100%;object-fit:cover;display:none;" alt="Optical image" />
+                        <div class="viewer-stage" id="viewerStage">
+                            <div id="vw-compare-pane" class="viewer-thumb viewer-compare-sar" style="display:none;">
+                                <div class="viewer-badge sensor">Query SAR</div>
+                                <div class="viewer-badge date" id="vw-sar-label">—</div>
+                                <img id="vw-sar-image" src="images/placeholder.svg" style="width:100%;height:100%;object-fit:cover;" alt="Query SAR image" />
+                            </div>
+                            <div id="vw-thumb" class="viewer-thumb">
+                                <div class="viewer-badge sensor" id="vw-sensor-badge">—</div>
+                                <div class="viewer-badge date" id="vw-date-badge">—</div>
+                                <div class="viewer-placeholder"><i class="ti ti-crosshair" aria-hidden="true"></i></div>
+                                <!-- Actual image loaded dynamically -->
+                                <img id="vw-image" style="width:100%;height:100%;object-fit:cover;display:none;" alt="Optical image" />
+                            </div>
                         </div>
                         <div class="viewer-actions">
                             <button class="btn-primary" id="downloadBtn"><i class="ti ti-download" aria-hidden="true"></i> Download</button>
-                            <button class="btn-sm" id="findSimilarBtn"><i class="ti ti-copy" aria-hidden="true"></i> Find similar</button>
-                            <button class="btn-sm"><i class="ti ti-map" aria-hidden="true"></i> Open in map</button>
+                            <button class="btn-sm" id="findSimilarBtn"><i class="ti ti-copy" aria-hidden="true"></i> Query with match</button>
                         </div>
                     </div>
 
@@ -207,10 +226,10 @@
                         </div>
                         <div class="meta-card">
                             <div class="meta-section-label">Technical</div>
+                            <div class="meta-kv"><span class="meta-kv-key">Cosine score</span><span id="md-cosine" class="meta-kv-value">—</span></div>
+                            <div class="meta-kv"><span class="meta-kv-key">Rank</span><span id="md-rank" class="meta-kv-value">—</span></div>
                             <div class="meta-kv"><span class="meta-kv-key">Resolution</span><span id="md-res" class="meta-kv-value">—</span></div>
                             <div class="meta-kv"><span class="meta-kv-key">Process level</span><span class="meta-kv-value">L2A</span></div>
-                            <div class="meta-kv"><span class="meta-kv-key">Bands</span><span class="meta-kv-value">—</span></div>
-                            <div class="meta-kv"><span class="meta-kv-key">Source</span><span class="meta-kv-value link">Bhoonidhi <i class="ti ti-external-link" aria-hidden="true"></i></span></div>
                         </div>
                     </div>
                 </div>

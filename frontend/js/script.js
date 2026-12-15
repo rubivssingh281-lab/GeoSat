@@ -6,7 +6,10 @@
     const API_BASE = window.GEOSAT_API_BASE || 'http://127.0.0.1:5000';
     const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
     let currentResults = [];           // array of result objects from API
+    let visibleResults = [];           // filtered/sorted subset shown in grid & viewer
+    let selectedResultIndex = -1;      // index inside visibleResults
     let selectedResult = null;         // for viewer
+    let compareSarActive = false;      // side-by-side SAR compare state
     let selectedFile = null;           // File object for upload
     let selectedArchiveFile = null;    // Archive SAR filename
     let currentQueryPreviewUrl = '';   // Data/Object/API URL for active SAR query
@@ -46,11 +49,22 @@
     const resultsQueryLabel = document.getElementById('resultsQueryLabel');
     const resultsTitle = document.getElementById('resultsTitle');
     const resultsMeta = document.getElementById('resultsMeta');
+    const resultsFilterInput = document.getElementById('resultsFilterInput');
+    const resultsSortSelect = document.getElementById('resultsSortSelect');
+    const toggleLayoutBtn = document.getElementById('toggleLayoutBtn');
 
     // Viewer elements
 
     const vwImage = document.getElementById('vw-image');
     const vwThumb = document.getElementById('vw-thumb');
+    const viewerStage = document.getElementById('viewerStage');
+    const vwComparePane = document.getElementById('vw-compare-pane');
+    const vwSarImage = document.getElementById('vw-sar-image');
+    const vwSarLabel = document.getElementById('vw-sar-label');
+    const compareToggleBtn = document.getElementById('compareToggleBtn');
+    const prevResultBtn = document.getElementById('prevResultBtn');
+    const nextResultBtn = document.getElementById('nextResultBtn');
+    const viewerIndexPill = document.getElementById('viewerIndexPill');
     const vwSensorBadge = document.getElementById('vw-sensor-badge');
     const vwDateBadge = document.getElementById('vw-date-badge');
     const vwTitle = document.getElementById('vw-title');
@@ -60,8 +74,11 @@
     const mdDate = document.getElementById('md-date');
     const mdCoords = document.getElementById('md-coords');
     const mdCloud = document.getElementById('md-cloud');
+    const mdCosine = document.getElementById('md-cosine');
+    const mdRank = document.getElementById('md-rank');
     const mdRes = document.getElementById('md-res');
     const downloadBtn = document.getElementById('downloadBtn');
+    const findSimilarBtn = document.getElementById('findSimilarBtn');
 
     // Dashboard
 
@@ -406,30 +423,37 @@
     // ============================================================
                           // Render Results
  
-    function renderResults(data) {
-        const query = data.query || 'uploaded image';
-        const count = data.count || 0;
-        resultsQueryLabel.textContent = `Query · "${query}"`;
-        resultsTitle.textContent = `${count} result${count !== 1 ? 's' : ''} found`;
+    function getFilteredSortedResults() {
+        const term = (resultsFilterInput?.value || '').trim().toLowerCase();
+        const sortBy = resultsSortSelect?.value || 'score-desc';
+        let list = currentResults.filter(item =>
+            !term || (item.filename || '').toLowerCase().includes(term)
+        );
+        if (sortBy === 'score-asc') {
+            list.sort((a, b) => (a.score || 0) - (b.score || 0));
+        } else if (sortBy === 'name-asc') {
+            list.sort((a, b) => (a.filename || '').localeCompare(b.filename || ''));
+        } else {
+            list.sort((a, b) => (b.score || 0) - (a.score || 0));
+        }
+        return list;
+    }
 
-        // generate a fake time (or use actual response time if available)
-        const timeStr = data.latency_ms ? `${(data.latency_ms / 1000).toFixed(2)} s` : '—';
-        resultsMeta.textContent = `Retrieved in ${timeStr} · sorted by similarity`;
-
-        if (count === 0) {
-            cardGrid.innerHTML = `<div class="result-card" style="grid-column:1/-1;padding:30px;text-align:center;color:var(--color-text-tertiary);">No results found.</div>`;
+    function drawResultCards() {
+        visibleResults = getFilteredSortedResults();
+        if (visibleResults.length === 0) {
+            cardGrid.innerHTML = `<div class="result-card" style="grid-column:1/-1;padding:30px;text-align:center;color:var(--color-text-tertiary);">No matching results found.</div>`;
             return;
         }
 
         let html = '';
-        currentResults.forEach((res, index) => {
+        visibleResults.forEach((res, index) => {
             const score = res.match_percent || 0;
             const filename = escapeHtml(res.filename || 'unknown');
             const safeUrl = sanitizeImageUrl(res.image_url);
             const imageUrl = safeUrl || 'images/placeholder.svg';
             const sensor = 'Optical';
             const date = filename.match(/\d{4}-\d{2}-\d{2}/) ? filename.match(/\d{4}-\d{2}-\d{2}/)[0] : '2024-01-01';
-            const coords = '—';
             const cloud = '—';
             const resStr = '10m';
             const tags = ['SAR', 'Optical'];
@@ -437,10 +461,9 @@
             html += `
                 <div class="result-card" data-index="${index}" onclick="viewResult(${index})">
                     <div class="result-thumb" style="background:var(--color-background-info);">
-                        <span class="result-badge sensor">${sensor.split(' ')[0]}</span>
+                        <span class="result-badge sensor">#${res.rank || index + 1} · ${sensor}</span>
                         <span class="result-badge cloud">☁ ${cloud}</span>
                         <i class="ti ti-crosshair result-icon" aria-hidden="true"></i>
-                        <!-- We'll load the image as background or img -->
                         <img src="${imageUrl}" style="width:100%;height:100%;object-fit:cover;position:absolute;top:0;left:0;opacity:0.85;" alt="${filename}" onerror="this.src='images/placeholder.svg'; this.style.opacity='0.4';" />
                     </div>
                     <div class="result-body">
@@ -462,10 +485,28 @@
             `;
         });
         cardGrid.innerHTML = html;
-
-        // After rendering, trigger score bar animation
         setTimeout(animateScores, 50);
     }
+
+    function renderResults(data) {
+        const query = data.query || 'uploaded image';
+        const count = data.count || 0;
+        const ttaTag = data.tta ? ' · TTA on' : '';
+        resultsQueryLabel.textContent = `Query · "${query}"`;
+        resultsTitle.textContent = `${count} result${count !== 1 ? 's' : ''} found`;
+
+        const timeStr = data.latency_ms ? `${(data.latency_ms / 1000).toFixed(2)} s` : '—';
+        resultsMeta.textContent = `Retrieved in ${timeStr}${ttaTag}`;
+        if (resultsFilterInput) resultsFilterInput.value = '';
+        drawResultCards();
+    }
+
+    resultsFilterInput?.addEventListener('input', drawResultCards);
+    resultsSortSelect?.addEventListener('change', drawResultCards);
+    toggleLayoutBtn?.addEventListener('click', () => {
+        cardGrid.classList.toggle('list-view');
+        toggleLayoutBtn.classList.toggle('active-toggle');
+    });
 
     // ============================================================
                       // Animate Scroll bar
@@ -491,9 +532,27 @@
     // ============================================================
                       // View Results (click card)
 
+    function updateCompareView() {
+        if (!viewerStage || !vwComparePane) return;
+        const canCompare = compareSarActive && Boolean(currentQueryPreviewUrl);
+        vwComparePane.style.display = canCompare ? 'flex' : 'none';
+        viewerStage.classList.toggle('compare-active', canCompare);
+        compareToggleBtn?.classList.toggle('active-toggle', compareSarActive);
+        if (canCompare && vwSarImage) {
+            vwSarImage.src = currentQueryPreviewUrl;
+            if (vwSarLabel) vwSarLabel.textContent = currentQueryPreviewName || 'SAR';
+        }
+    }
+
+    compareToggleBtn?.addEventListener('click', () => {
+        compareSarActive = !compareSarActive;
+        updateCompareView();
+    });
+
     function viewResult(index) {
-        const res = currentResults[index];
+        const res = visibleResults[index] || currentResults[index];
         if (!res) return;
+        selectedResultIndex = index;
         selectedResult = res;
 
         // Populate viewer
@@ -511,7 +570,13 @@
             vwImage.style.display = 'block';
         }
 
-        // Set metadata (extract from filename or use defaults)
+        const total = visibleResults.length || currentResults.length;
+        if (viewerIndexPill) viewerIndexPill.textContent = `${index + 1} / ${total}`;
+        if (prevResultBtn) prevResultBtn.disabled = index <= 0;
+        if (nextResultBtn) nextResultBtn.disabled = index >= total - 1;
+        updateCompareView();
+
+        // Set metadata
         const sensor = 'Optical';
         const date = filename.match(/\d{4}-\d{2}-\d{2}/) ? filename.match(/\d{4}-\d{2}-\d{2}/)[0] : '—';
         const coords = '—';
@@ -530,15 +595,45 @@
         mdDate.textContent = date;
         mdCoords.textContent = coords;
         mdCloud.textContent = cloud === '—' ? '—' : `${cloud}%`;
+        if (mdCosine) mdCosine.textContent = res.score != null ? Number(res.score).toFixed(4) : '—';
+        if (mdRank) mdRank.textContent = res.rank != null ? `#${res.rank}` : `#${index + 1}`;
         mdRes.textContent = resStr;
 
-        // Setup download button
+        // Setup download button cleanly
         downloadBtn.onclick = () => {
-            if (imageUrl) window.open(imageUrl, '_blank');
+            if (!safeUrl) return;
+            const link = document.createElement('a');
+            link.href = safeUrl;
+            link.download = filename;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
         };
+
+        if (findSimilarBtn) {
+            findSimilarBtn.onclick = () => {
+                selectedArchiveFile = filename;
+                currentQueryPreviewUrl = `${API_BASE}/api/image/sar/${encodeURIComponent(filename)}`;
+                currentQueryPreviewName = filename;
+                selectedFile = null;
+                updateQueryPreview();
+                navigateTo('search');
+                doSearch();
+            };
+        }
 
         navigateTo('viewer');
     }
+
+    prevResultBtn?.addEventListener('click', () => {
+        if (selectedResultIndex > 0) viewResult(selectedResultIndex - 1);
+    });
+    nextResultBtn?.addEventListener('click', () => {
+        const total = visibleResults.length || currentResults.length;
+        if (selectedResultIndex < total - 1) viewResult(selectedResultIndex + 1);
+    });
 
     // ============================================================
                     // Dashboard: fetch /api/status
