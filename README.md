@@ -41,6 +41,7 @@ GeoSat trains two ResNet18-based encoder networks — one for SAR imagery and on
 │   ├── test_retrieval.py             # CLI retrieval evaluation script
 │   ├── test_security.py              # Automated cybersecurity test suite
 │   ├── test_ml_pipeline.py           # Automated ML pipeline & batch retrieval test suite
+│   ├── test_frontend_contract.py     # Frontend DOM ID and API route contract tests
 │   └── requirements.txt              # Backend dependencies
 ├── frontend/
 │   ├── index.html                    # Decoupled web interface
@@ -281,10 +282,11 @@ run.bat
 
 Open `http://127.0.0.1:8080` to use the GeoSat interface, which provides:
 
-- **Search** — text query, image upload, and map-region query tabs with sensor type, date range, and cloud cover filters
-- **Results** — image grid with cosine similarity scores and metadata tags
-- **Image Viewer** — full-resolution view with sensor, date, coordinate, and resolution metadata
-- **Dashboard** — live backend/device/cache status and query log with latency tracking
+- **Search** — drag-and-drop SAR upload and live **SAR Archive Browser** with query preview, Top-K selector (`3–24`), minimum similarity threshold slider, and horizontal-flip **TTA** toggle
+- **Results** — sortable & filterable optical match grid/list view with cosine similarity scores
+- **Image Viewer** — side-by-side **SAR vs. Optical** comparison toggle, Prev/Next navigation (with `ArrowLeft`/`ArrowRight` shortcuts), cosine score metadata, and image download
+- **Dashboard** — live P50/P95/P99 latency percentiles, model parameter telemetry (`/api/models/info`), evaluation benchmarks, and interactive Warmup / Clear Cache controls
+- **Theme & Session UX** — persistent dark/light mode toggle, non-blocking toast notifications, and Sign In / Create Account session modal
 
 ---
 
