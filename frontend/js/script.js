@@ -83,13 +83,25 @@
     // Dashboard
 
     const dashIndexed = document.getElementById('dashIndexed');
+    const dashSarCount = document.getElementById('dashSarCount');
     const dashIndexStatus = document.getElementById('dashIndexStatus');
+    const dashMemoryHint = document.getElementById('dashMemoryHint');
     const dashEncoder = document.getElementById('dashEncoder');
+    const dashParamsHint = document.getElementById('dashParamsHint');
     const dashQueryTime = document.getElementById('dashQueryTime');
+    const dashUptimeHint = document.getElementById('dashUptimeHint');
     const dashDim = document.getElementById('dashDim');
-    const dashFramework = document.getElementById('dashFramework');
-    const dashDevice = document.getElementById('dashDevice');
+    const dashPercentiles = document.getElementById('dashPercentiles');
+    const dashQueryCounts = document.getElementById('dashQueryCounts');
+    const dashRateLimit = document.getElementById('dashRateLimit');
+    const dashFrameworkDevice = document.getElementById('dashFrameworkDevice');
     const dashBatch = document.getElementById('dashBatch');
+    const dashEvalRecall = document.getElementById('dashEvalRecall');
+    const dashEvalMrr = document.getElementById('dashEvalMrr');
+    const dashRefreshBtn = document.getElementById('dashRefreshBtn');
+    const warmupCacheBtn = document.getElementById('warmupCacheBtn');
+    const invalidateCacheBtn = document.getElementById('invalidateCacheBtn');
+    const dashActionStatus = document.getElementById('dashActionStatus');
 
     // ============================================================
                             // Navigation
@@ -636,38 +648,86 @@
     });
 
     // ============================================================
-                    // Dashboard: fetch /api/status
+                    // Dashboard: fetch /api/status, /api/metrics, /api/models/info
+
+    function showDashBanner(message, variant = '') {
+        if (!dashActionStatus) return;
+        dashActionStatus.className = 'dash-action-status' + (variant ? ` ${variant}` : '');
+        dashActionStatus.textContent = message;
+        dashActionStatus.style.display = 'block';
+    }
 
     async function fetchDashboardStatus() {
         try {
-            const [statusResp, metricsResp] = await Promise.all([
+            const [statusResp, metricsResp, modelsResp] = await Promise.all([
                 fetch(`${API_BASE}/api/status`),
-                fetch(`${API_BASE}/api/metrics`)
+                fetch(`${API_BASE}/api/metrics`),
+                fetch(`${API_BASE}/api/models/info`),
             ]);
             if (!statusResp.ok || !metricsResp.ok) throw new Error('Status API error');
             const data = await statusResp.json();
             const metrics = await metricsResp.json();
+            const modelsInfo = modelsResp.ok ? await modelsResp.json() : null;
 
             dashIndexed.textContent = data.optical_images ?? '—';
-            dashIndexStatus.textContent = data.embedding_cache_found ? 'Loaded ✓' : 'Not cached';
-            dashIndexStatus.style.color = data.embedding_cache_found ? 'var(--color-text-success)' : 'var(--color-text-warning)';
-            dashEncoder.textContent = 'ResNet18';
-            dashQueryTime.textContent = metrics.average_latency_ms == null
-                ? '—'
-                : `${(metrics.average_latency_ms / 1000).toFixed(2)}s`;
-            dashDim.textContent = data.embedding_dimension ?? '—';
-            dashFramework.textContent = data.framework ?? '—';
-            dashDevice.textContent = data.device ?? '—';
-            dashBatch.textContent = data.batch_size ?? '—';
-            if (queryLog.length) {
-                const average = queryLog.reduce((sum, item) => sum + item.ms, 0) / queryLog.length;
-                dashQueryTime.textContent = `${(average / 1000).toFixed(2)}s`;
+            if (dashSarCount) dashSarCount.textContent = `${data.sar_images ?? 0} SAR · ${data.optical_images ?? 0} Optical`;
+
+            dashIndexStatus.textContent = data.cache_loaded_in_memory
+                ? 'In Memory ✓'
+                : (data.embedding_cache_found ? 'On Disk ✓' : 'Not cached');
+            dashIndexStatus.style.color = (data.cache_loaded_in_memory || data.embedding_cache_found)
+                ? 'var(--color-text-success)'
+                : 'var(--color-text-warning)';
+            if (dashMemoryHint) {
+                dashMemoryHint.textContent = `mem: ${data.cache_loaded_in_memory ? 'warm' : 'cold'} · disk: ${data.embedding_cache_found ? 'yes' : 'no'}`;
             }
+
+            dashEncoder.textContent = modelsInfo?.backbone || 'ResNet18';
+            const sarParams = modelsInfo?.sar_encoder?.total_params;
+            if (dashParamsHint) {
+                dashParamsHint.textContent = sarParams
+                    ? `${(sarParams / 1e6).toFixed(1)}M params/encoder`
+                    : 'Dual ResNet18 encoders';
+            }
+
+            const p50 = metrics.p50_latency_ms ?? metrics.average_latency_ms;
+            dashQueryTime.textContent = p50 == null ? '—' : `${p50}ms`;
+            if (dashUptimeHint) {
+                dashUptimeHint.textContent = metrics.uptime_seconds != null ? `uptime: ${metrics.uptime_seconds}s` : 'uptime: —';
+            }
+
+            if (dashPercentiles) {
+                const p50s = metrics.p50_latency_ms != null ? `${metrics.p50_latency_ms}ms` : '—';
+                const p95s = metrics.p95_latency_ms != null ? `${metrics.p95_latency_ms}ms` : '—';
+                const p99s = metrics.p99_latency_ms != null ? `${metrics.p99_latency_ms}ms` : '—';
+                dashPercentiles.textContent = `${p50s} / ${p95s} / ${p99s}`;
+            }
+            if (dashQueryCounts) {
+                dashQueryCounts.textContent = `${metrics.total_queries ?? 0} total · ${metrics.failed_queries ?? 0} failed`;
+            }
+            if (dashRateLimit) {
+                dashRateLimit.textContent = `${data.rate_limit_per_minute ?? '—'} req/min (${metrics.rate_limited_queries ?? 0} blocked)`;
+            }
+
+            dashDim.textContent = data.embedding_dimension ?? '—';
+            if (dashFrameworkDevice) dashFrameworkDevice.textContent = `${data.framework ?? 'PyTorch'} / ${data.device ?? '—'}`;
+            if (dashBatch) dashBatch.textContent = `${data.batch_size ?? '—'} · TTA ${modelsInfo?.tta_supported ? 'ready' : 'off'}`;
+
+            const bench = data.evaluation_benchmark;
+            const diag = data.embedding_diagnostics;
+            if (dashEvalRecall) {
+                dashEvalRecall.textContent = bench ? `${bench['R@1']}% / ${bench['R@5']}%` : 'Run evaluate.py';
+            }
+            if (dashEvalMrr) {
+                const mrrVal = bench?.MRR != null ? bench.MRR : '—';
+                const marginVal = diag?.contrastive_margin != null ? diag.contrastive_margin : '—';
+                dashEvalMrr.textContent = `${mrrVal} / ${marginVal}`;
+            }
+
             document.querySelector('.status-text').textContent =
                 data.dataset_found ? `Index online · ${data.optical_images}` : 'Dataset unavailable';
             if (metrics.failed_queries > 0) {
-                document.querySelector('.status-text').textContent +=
-                    ` · ${metrics.failed_queries} failed`;
+                document.querySelector('.status-text').textContent += ` · ${metrics.failed_queries} failed`;
             }
         } catch (err) {
             console.error('Dashboard fetch error:', err);
@@ -675,6 +735,54 @@
             dashIndexStatus.textContent = 'Offline';
         }
     }
+
+    dashRefreshBtn?.addEventListener('click', async () => {
+        await fetchDashboardStatus();
+        showDashBanner('Telemetry refreshed from backend.', 'success');
+    });
+
+    warmupCacheBtn?.addEventListener('click', async () => {
+        warmupCacheBtn.disabled = true;
+        showDashBanner('Warming up encoders and optical embedding cache...');
+        try {
+            const resp = await fetch(`${API_BASE}/api/cache/warmup`, {
+                method: 'POST',
+                headers: getAuthHeaders(),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+            showDashBanner(`Cache warm (${data.cached_images} images in ${data.elapsed_ms}ms).`, 'success');
+            await fetchDashboardStatus();
+        } catch (err) {
+            showDashBanner(`Warmup failed: ${err.message}`, 'error');
+        } finally {
+            warmupCacheBtn.disabled = false;
+        }
+    });
+
+    invalidateCacheBtn?.addEventListener('click', async () => {
+        invalidateCacheBtn.disabled = true;
+        try {
+            const resp = await fetch(`${API_BASE}/api/cache/invalidate`, {
+                method: 'POST',
+                headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ disk: false }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (resp.status === 401) {
+                showDashBanner('Sign in required to clear the server cache.', 'error');
+                openAuthModal('login');
+                return;
+            }
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+            showDashBanner('In-memory embedding cache cleared.', 'success');
+            await fetchDashboardStatus();
+        } catch (err) {
+            showDashBanner(`Cache clear failed: ${err.message}`, 'error');
+        } finally {
+            invalidateCacheBtn.disabled = false;
+        }
+    });
 
     // ============================================================
                       // Query Log (static mock)

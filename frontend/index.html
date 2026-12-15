@@ -237,31 +237,39 @@
 
             <!-- Page 4: Dashboard -->
             <div class="page" id="page-dash">
-                <div class="page-header">
-                    <div class="page-label">System dashboard</div>
-                    <h2 class="page-title">Backend status</h2>
+                <div class="dash-topbar">
+                    <div class="page-header" style="margin-bottom:0;">
+                        <div class="page-label">System dashboard</div>
+                        <h2 class="page-title">Backend telemetry &amp; benchmarks</h2>
+                    </div>
+                    <div class="dash-actions">
+                        <button type="button" class="btn-sm" id="dashRefreshBtn"><i class="ti ti-refresh" aria-hidden="true"></i> Refresh</button>
+                        <button type="button" class="btn-sm" id="warmupCacheBtn"><i class="ti ti-flame" aria-hidden="true"></i> Warmup cache</button>
+                        <button type="button" class="btn-sm" id="invalidateCacheBtn"><i class="ti ti-trash" aria-hidden="true"></i> Clear cache</button>
+                    </div>
                 </div>
+                <div id="dashActionStatus" class="dash-action-status" style="display:none;"></div>
 
                 <div class="stats-grid" id="dashboardStats">
                     <div class="stat-card">
                         <div class="stat-label">Images indexed</div>
                         <div class="stat-value" id="dashIndexed">—</div>
-                        <div class="stat-hint">total vectors</div>
+                        <div class="stat-hint" id="dashSarCount">SAR / Optical archive</div>
                     </div>
                     <div class="stat-card">
-                        <div class="stat-label">FAISS index</div>
+                        <div class="stat-label">Embedding cache</div>
                         <div class="stat-value" id="dashIndexStatus">Loading…</div>
-                        <div class="stat-hint">on disk</div>
+                        <div class="stat-hint" id="dashMemoryHint">memory &amp; disk</div>
                     </div>
                     <div class="stat-card">
                         <div class="stat-label">Query encoder</div>
                         <div class="stat-value" id="dashEncoder">—</div>
-                        <div class="stat-hint">PyTorch</div>
+                        <div class="stat-hint" id="dashParamsHint">PyTorch parameters</div>
                     </div>
                     <div class="stat-card">
-                        <div class="stat-label">Avg query time</div>
+                        <div class="stat-label">P50 query latency</div>
                         <div class="stat-value warning" id="dashQueryTime">—</div>
-                        <div class="stat-hint">p50 latency</div>
+                        <div class="stat-hint" id="dashUptimeHint">uptime: —</div>
                     </div>
                 </div>
 
@@ -282,18 +290,18 @@
 
                 <div class="bottom-stats">
                     <div class="stat-card">
-                        <div class="stat-label">Index details</div>
-                        <div class="meta-kv"><span class="meta-kv-key">Type</span><span class="meta-kv-value">FAISS IVF-PQ</span></div>
+                        <div class="stat-label">Latency SLO &amp; traffic</div>
+                        <div class="meta-kv"><span class="meta-kv-key">P50 / P95 / P99</span><span class="meta-kv-value" id="dashPercentiles">—</span></div>
+                        <div class="meta-kv"><span class="meta-kv-key">Total / Failed</span><span class="meta-kv-value" id="dashQueryCounts">—</span></div>
+                        <div class="meta-kv"><span class="meta-kv-key">Rate limit</span><span class="meta-kv-value" id="dashRateLimit">—</span></div>
                         <div class="meta-kv"><span class="meta-kv-key">Vector dim</span><span class="meta-kv-value" id="dashDim">—</span></div>
-                        <div class="meta-kv"><span class="meta-kv-key">Num cells</span><span class="meta-kv-value">1,024</span></div>
-                        <div class="meta-kv"><span class="meta-kv-key">Build time</span><span class="meta-kv-value">4h 23m</span></div>
                     </div>
                     <div class="stat-card">
-                        <div class="stat-label">Model registry</div>
-                        <div class="meta-kv"><span class="meta-kv-key">Framework</span><span class="meta-kv-value" id="dashFramework">—</span></div>
-                        <div class="meta-kv"><span class="meta-kv-key">Device</span><span class="meta-kv-value" id="dashDevice">—</span></div>
-                        <div class="meta-kv"><span class="meta-kv-key">Batch size</span><span class="meta-kv-value" id="dashBatch">—</span></div>
-                        <div class="meta-kv"><span class="meta-kv-key">Similarity</span><span class="meta-kv-value">Cosine</span></div>
+                        <div class="stat-label">Model &amp; benchmark</div>
+                        <div class="meta-kv"><span class="meta-kv-key">Framework / Device</span><span class="meta-kv-value" id="dashFrameworkDevice">—</span></div>
+                        <div class="meta-kv"><span class="meta-kv-key">Batch / TTA</span><span class="meta-kv-value" id="dashBatch">—</span></div>
+                        <div class="meta-kv"><span class="meta-kv-key">Eval R@1 / R@5</span><span class="meta-kv-value" id="dashEvalRecall">—</span></div>
+                        <div class="meta-kv"><span class="meta-kv-key">Eval MRR / Margin</span><span class="meta-kv-value" id="dashEvalMrr">—</span></div>
                     </div>
                 </div>
             </div>
