@@ -56,13 +56,13 @@
 
                 <!-- Query tabs -->
                 <div class="query-tabs">
-                    <button class="query-tab" data-tab="text">Text query</button>
-                    <button class="query-tab active" data-tab="image">Image upload</button>
-                    <button class="query-tab" data-tab="map">Map region</button>
+                    <button class="query-tab active" data-tab="image"><i class="ti ti-upload" aria-hidden="true"></i> Image upload</button>
+                    <button class="query-tab" data-tab="archive"><i class="ti ti-database-search" aria-hidden="true"></i> SAR archive</button>
+                    <button class="query-tab" data-tab="text" title="Coming soon">Text query</button>
                 </div>
 
                 <!-- Text query (disabled placeholder) -->
-                <textarea id="q-text" class="query-textarea" placeholder="Describe what you're looking for — text search is not yet supported; please use the image upload tab." disabled style="background:var(--color-background-tertiary);color:var(--color-text-tertiary);"></textarea>
+                <textarea id="q-text" class="query-textarea" placeholder="Describe what you're looking for — text search is not yet supported; please use Image upload or SAR archive." disabled style="background:var(--color-background-tertiary);color:var(--color-text-tertiary);display:none;"></textarea>
 
                 <!-- Image upload area -->
                 <div class="upload-area" id="uploadArea">
@@ -76,35 +76,57 @@
                     <input type="file" id="fileInput" accept="image/*" style="display:none;" />
                 </div>
 
-                <!-- Advanced filters -->
-                <details class="filters-details">
+                <!-- Archive sample selector -->
+                <div class="archive-browser" id="archiveBrowser" style="display:none;">
+                    <div class="archive-toolbar">
+                        <span class="archive-subtitle"><i class="ti ti-radar-2" aria-hidden="true"></i> Click any SAR tile from the backend dataset</span>
+                        <button type="button" class="btn-sm" id="refreshArchiveBtn"><i class="ti ti-refresh" aria-hidden="true"></i> Refresh</button>
+                    </div>
+                    <div class="archive-grid" id="archiveGrid">
+                        <div class="archive-loading">Loading SAR samples...</div>
+                    </div>
+                </div>
+
+                <!-- Selected SAR query preview -->
+                <div class="query-preview-card" id="queryPreviewCard" style="display:none;">
+                    <img id="queryPreviewImg" src="images/placeholder.svg" alt="Selected SAR query preview" />
+                    <div class="query-preview-meta">
+                        <span class="query-preview-badge">ACTIVE SAR QUERY</span>
+                        <div class="query-preview-name" id="queryPreviewLabel">—</div>
+                        <button type="button" class="btn-sm" id="clearQueryPreviewBtn">Clear query</button>
+                    </div>
+                </div>
+
+                <!-- Retrieval parameters -->
+                <details class="filters-details" open>
                     <summary class="filters-summary">
                         <i class="ti ti-adjustments-horizontal" aria-hidden="true"></i>
-                        Advanced filters
+                        Retrieval parameters
                         <i class="ti ti-chevron-down" aria-hidden="true"></i>
                     </summary>
                     <div class="filters-panel">
                         <div class="filter-group">
-                            <div class="filter-label">Sensor type</div>
+                            <div class="filter-label">Top-K matches</div>
+                            <select id="topKSelect" class="filter-select">
+                                <option value="3">Top 3</option>
+                                <option value="6" selected>Top 6</option>
+                                <option value="12">Top 12</option>
+                                <option value="24">Top 24</option>
+                            </select>
+                        </div>
+                        <div class="filter-group">
+                            <div class="filter-label">Min similarity: <span id="minScoreVal">0%</span></div>
+                            <input id="minScoreRange" type="range" min="0" max="95" value="0" step="5" class="cloud-slider" />
+                        </div>
+                        <div class="filter-group">
+                            <div class="filter-label">Accuracy boost</div>
                             <div class="filter-options">
-                                <label><input type="checkbox" checked /> Optical</label>
-                                <label><input type="checkbox" /> SAR</label>
-                                <label><input type="checkbox" /> Infrared</label>
+                                <label title="Average predictions across original and flipped SAR views">
+                                    <input type="checkbox" id="ttaCheckbox" /> Enable flip TTA
+                                </label>
                             </div>
                         </div>
-                        <div class="filter-group">
-                            <div class="filter-label">Date range</div>
-                            <div class="date-range">
-                                <input type="date" value="2024-01-01" />
-                                <span>→</span>
-                                <input type="date" value="2024-06-22" />
-                            </div>
-                        </div>
-                        <div class="filter-group">
-                            <div class="filter-label">Max cloud cover: <span id="cc-val">30%</span></div>
-                            <input type="range" min="0" max="100" value="30" step="1" class="cloud-slider" oninput="document.getElementById('cc-val').textContent=this.value+'%'" />
-                        </div>
-                        <button class="btn-clear-filters">Clear all filters</button>
+                        <button type="button" class="btn-clear-filters" id="resetParamsBtn">Reset defaults</button>
                     </div>
                 </details>
 

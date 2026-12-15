@@ -8,6 +8,9 @@
     let currentResults = [];           // array of result objects from API
     let selectedResult = null;         // for viewer
     let selectedFile = null;           // File object for upload
+    let selectedArchiveFile = null;    // Archive SAR filename
+    let currentQueryPreviewUrl = '';   // Data/Object/API URL for active SAR query
+    let currentQueryPreviewName = '';  // Name of active SAR query
     let queryLog = [];
 
     // ============================================================
@@ -19,6 +22,18 @@
     const fileInfo = document.getElementById('fileInfo');
     const fileName = document.getElementById('fileName');
     const clearFileBtn = document.getElementById('clearFileBtn');
+    const archiveBrowser = document.getElementById('archiveBrowser');
+    const archiveGrid = document.getElementById('archiveGrid');
+    const refreshArchiveBtn = document.getElementById('refreshArchiveBtn');
+    const queryPreviewCard = document.getElementById('queryPreviewCard');
+    const queryPreviewImg = document.getElementById('queryPreviewImg');
+    const queryPreviewLabel = document.getElementById('queryPreviewLabel');
+    const clearQueryPreviewBtn = document.getElementById('clearQueryPreviewBtn');
+    const topKSelect = document.getElementById('topKSelect');
+    const minScoreRange = document.getElementById('minScoreRange');
+    const minScoreVal = document.getElementById('minScoreVal');
+    const ttaCheckbox = document.getElementById('ttaCheckbox');
+    const resetParamsBtn = document.getElementById('resetParamsBtn');
     const searchBtn = document.getElementById('searchBtn');
     const searchStatus = document.getElementById('search-status');
     const statusLines = {
@@ -130,10 +145,51 @@
             showSearchError('Please choose an image smaller than 25 MB.');
             return;
         }
+        if (currentQueryPreviewUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(currentQueryPreviewUrl);
+        }
         selectedFile = file;
+        selectedArchiveFile = null;
+        document.querySelectorAll('.archive-item.selected').forEach(el => el.classList.remove('selected'));
+
+        currentQueryPreviewUrl = URL.createObjectURL(file);
+        currentQueryPreviewName = file.name;
         fileName.textContent = file.name;
         fileInfo.style.display = 'block';
         searchStatus.style.display = 'none';
+        updateQueryPreview();
+    }
+
+    function selectArchiveSample(filename, itemEl) {
+        if (currentQueryPreviewUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(currentQueryPreviewUrl);
+        }
+        selectedFile = null;
+        fileInput.value = '';
+        fileInfo.style.display = 'none';
+        fileName.textContent = '';
+
+        selectedArchiveFile = filename;
+        document.querySelectorAll('.archive-item.selected').forEach(el => el.classList.remove('selected'));
+        itemEl?.classList.add('selected');
+
+        currentQueryPreviewUrl = `${API_BASE}/api/image/sar/${encodeURIComponent(filename)}`;
+        currentQueryPreviewName = filename;
+        searchStatus.style.display = 'none';
+        updateQueryPreview();
+    }
+
+    function updateQueryPreview() {
+        if (!queryPreviewCard) return;
+        if (currentQueryPreviewUrl && currentQueryPreviewName) {
+            queryPreviewImg.src = currentQueryPreviewUrl;
+            queryPreviewLabel.textContent = currentQueryPreviewName;
+            queryPreviewCard.style.display = 'flex';
+        } else {
+            queryPreviewCard.style.display = 'none';
+            queryPreviewImg.src = 'images/placeholder.svg';
+            queryPreviewLabel.textContent = '—';
+        }
     }
 
     clearFileBtn.addEventListener('click', (e) => {
@@ -141,12 +197,58 @@
         clearFileSelection();
     });
 
+    clearQueryPreviewBtn?.addEventListener('click', clearFileSelection);
+
     function clearFileSelection() {
+        if (currentQueryPreviewUrl.startsWith('blob:')) {
+            URL.revokeObjectURL(currentQueryPreviewUrl);
+        }
         selectedFile = null;
+        selectedArchiveFile = null;
+        currentQueryPreviewUrl = '';
+        currentQueryPreviewName = '';
         fileInput.value = '';
         fileInfo.style.display = 'none';
         fileName.textContent = '';
+        document.querySelectorAll('.archive-item.selected').forEach(el => el.classList.remove('selected'));
+        updateQueryPreview();
     }
+
+    async function loadArchiveSamples() {
+        if (!archiveGrid) return;
+        archiveGrid.innerHTML = '<div class="archive-loading">Loading SAR samples...</div>';
+        try {
+            const resp = await fetch(`${API_BASE}/api/images/sar?limit=24`);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const data = await resp.json();
+            const files = data.files || [];
+            if (!files.length) {
+                archiveGrid.innerHTML = '<div class="archive-loading">No SAR images found in backend archive.</div>';
+                return;
+            }
+            archiveGrid.innerHTML = '';
+            files.forEach(fname => {
+                const card = document.createElement('button');
+                card.type = 'button';
+                card.className = 'archive-item';
+                if (selectedArchiveFile === fname) card.classList.add('selected');
+                const safeSrc = sanitizeImageUrl(`/api/image/sar/${fname}`) || 'images/placeholder.svg';
+                card.innerHTML = `
+                    <img src="${safeSrc}" alt="${escapeHtml(fname)}" loading="lazy" />
+                    <div class="archive-item-label" title="${escapeHtml(fname)}">${escapeHtml(fname)}</div>
+                `;
+                card.addEventListener('click', () => selectArchiveSample(fname, card));
+                archiveGrid.appendChild(card);
+            });
+        } catch (err) {
+            archiveGrid.innerHTML = `<div class="archive-loading">Failed to load SAR archive: ${escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    refreshArchiveBtn?.addEventListener('click', loadArchiveSamples);
+    minScoreRange?.addEventListener('input', () => {
+        if (minScoreVal) minScoreVal.textContent = `${minScoreRange.value}%`;
+    });
 
     function escapeHtml(value) {
         return String(value)
@@ -188,8 +290,8 @@
                         // Search (doSearch)
 
     async function doSearch() {
-        if (!selectedFile) {
-            alert('Please select a SAR image to query.');
+        if (!selectedFile && !selectedArchiveFile) {
+            showSearchError('Please upload a SAR image or pick a tile from the SAR archive.');
             return;
         }
 
@@ -207,20 +309,50 @@
         searchBtn.innerHTML = '<i class="ti ti-loader"></i> Searching...';
 
         try {
-            const formData = new FormData();
-            formData.append('file', selectedFile);
-            formData.append('k', '6');        // you can make these adjustable
-            formData.append('limit', '2000');
-            formData.append('refresh_cache', 'false');
+            const kVal = topKSelect ? topKSelect.value : '6';
+            const minScorePct = minScoreRange ? parseInt(minScoreRange.value, 10) : 0;
+            const ttaEnabled = Boolean(ttaCheckbox && ttaCheckbox.checked);
 
             const controller = new AbortController();
             const timeout = setTimeout(() => controller.abort(), 120000);
-            const response = await fetch(`${API_BASE}/api/retrieve`, {
-                method: 'POST',
-                headers: getAuthHeaders(),
-                body: formData,
-                signal: controller.signal
-            });
+            let fetchOptions;
+
+            if (selectedFile) {
+                const formData = new FormData();
+                formData.append('file', selectedFile);
+                formData.append('k', kVal);
+                formData.append('limit', '2000');
+                formData.append('refresh_cache', 'false');
+                formData.append('tta', String(ttaEnabled));
+                if (minScorePct > 0) {
+                    formData.append('min_score', (minScorePct / 100).toFixed(2));
+                }
+                fetchOptions = {
+                    method: 'POST',
+                    headers: getAuthHeaders(),
+                    body: formData,
+                    signal: controller.signal,
+                };
+            } else {
+                const payload = {
+                    query_file: selectedArchiveFile,
+                    k: parseInt(kVal, 10),
+                    limit: 2000,
+                    refresh_cache: false,
+                    tta: ttaEnabled,
+                };
+                if (minScorePct > 0) {
+                    payload.min_score = Number((minScorePct / 100).toFixed(2));
+                }
+                fetchOptions = {
+                    method: 'POST',
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify(payload),
+                    signal: controller.signal,
+                };
+            }
+
+            const response = await fetch(`${API_BASE}/api/retrieve`, fetchOptions);
             clearTimeout(timeout);
 
             if (!response.ok) {
@@ -473,23 +605,36 @@
 
     document.querySelectorAll('.query-tab').forEach(tab => {
         tab.addEventListener('click', function() {
+            const mode = this.dataset.tab;
+            if (mode === 'text') {
+                showSearchError('Text query is not yet supported — please use Image upload or SAR archive.');
+                return;
+            }
             document.querySelectorAll('.query-tab').forEach(t => t.classList.remove('active'));
             this.classList.add('active');
-            // If 'image' tab is not active, maybe show a message
-            if (this.dataset.tab !== 'image') {
-                alert('Only Image upload is supported in this demo.');
+            searchStatus.style.display = 'none';
+
+            if (mode === 'archive') {
+                uploadArea.style.display = 'none';
+                archiveBrowser.style.display = 'block';
+                if (!archiveGrid.querySelector('.archive-item')) {
+                    loadArchiveSamples();
+                }
+            } else {
+                uploadArea.style.display = 'block';
+                archiveBrowser.style.display = 'none';
             }
         });
     });
 
     // ============================================================
-                            // Clear Filters
+                            // Reset Retrieval Parameters
 
-    document.querySelector('.btn-clear-filters')?.addEventListener('click', function() {
-        document.querySelectorAll('.filters-panel input[type="checkbox"]').forEach(cb => cb.checked = false);
-        document.querySelector('.filters-panel input[type="range"]').value = 30;
-        document.getElementById('cc-val').textContent = '30%';
-        document.querySelectorAll('.filters-panel input[type="date"]').forEach(d => d.value = '');
+    resetParamsBtn?.addEventListener('click', function() {
+        if (topKSelect) topKSelect.value = '6';
+        if (minScoreRange) minScoreRange.value = '0';
+        if (minScoreVal) minScoreVal.textContent = '0%';
+        if (ttaCheckbox) ttaCheckbox.checked = false;
     });
 
     // ============================================================
