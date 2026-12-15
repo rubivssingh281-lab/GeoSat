@@ -14,14 +14,19 @@
         <!-- ===== SIDEBAR ===== -->
         <nav class="sidebar">
             <div class="sidebar-header">
-                <div class="brand">
-                    <div class="brand-icon">
-                        <img src="images/favicon.svg" alt="GeoSat Logo" style="width:28px;height:28px;display:block;" />
+                <div class="brand-row">
+                    <div class="brand">
+                        <div class="brand-icon">
+                            <img src="images/favicon.svg" alt="GeoSat Logo" style="width:28px;height:28px;display:block;" />
+                        </div>
+                        <div>
+                            <div class="brand-name">GeoSat</div>
+                            <div class="brand-version">Retrieval v2.1</div>
+                        </div>
                     </div>
-                    <div>
-                        <div class="brand-name">GeoSat</div>
-                        <div class="brand-version">Retrieval v2.1</div>
-                    </div>
+                    <button type="button" class="theme-toggle-btn" id="themeToggleBtn" title="Toggle dark/light theme" aria-label="Toggle color theme">
+                        <i class="ti ti-moon" aria-hidden="true"></i>
+                    </button>
                 </div>
             </div>
             <div class="sidebar-nav">
@@ -335,6 +340,8 @@
         </form>
     </div>
 </div>
+
+<div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
 <!-- ===== JAVASCRIPT ===== -->
 <script src="js/script.js"></script>

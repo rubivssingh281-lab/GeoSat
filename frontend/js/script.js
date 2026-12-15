@@ -945,6 +945,7 @@
             authPassword.value = '';
             renderAuthStatus();
             closeAuthModal();
+            showToast(`Signed in as ${data.user.username}`, 'success');
         } catch (err) {
             authError.textContent = err.message;
             authError.style.display = 'block';
@@ -964,6 +965,7 @@
         sessionStorage.removeItem(AUTH_STORAGE_KEY);
         currentUser = null;
         renderAuthStatus();
+        showToast('Signed out cleanly.', 'info');
     }
 
     async function checkAuthSession() {
@@ -986,8 +988,56 @@
     }
 
     // ============================================================
+                        // Theme, Toasts & Keyboard Nav
+
+    const themeToggleBtn = document.getElementById('themeToggleBtn');
+    const toastContainer = document.getElementById('toastContainer');
+    const THEME_STORAGE_KEY = 'geosat_theme';
+
+    function showToast(message, variant = 'info') {
+        if (!toastContainer) return;
+        const toast = document.createElement('div');
+        toast.className = `toast ${variant}`;
+        toast.textContent = message;
+        toastContainer.appendChild(toast);
+        setTimeout(() => {
+            toast.remove();
+        }, 3200);
+    }
+
+    function applyTheme(theme) {
+        const isDark = theme === 'dark';
+        document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
+        if (themeToggleBtn) {
+            themeToggleBtn.innerHTML = isDark
+                ? '<i class="ti ti-sun" aria-hidden="true"></i>'
+                : '<i class="ti ti-moon" aria-hidden="true"></i>';
+        }
+    }
+
+    themeToggleBtn?.addEventListener('click', () => {
+        const current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+        const next = current === 'dark' ? 'light' : 'dark';
+        localStorage.setItem(THEME_STORAGE_KEY, next);
+        applyTheme(next);
+    });
+
+    document.addEventListener('keydown', (e) => {
+        if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+        const viewerActive = document.getElementById('page-viewer')?.classList.contains('active');
+        if (!viewerActive) return;
+        if (e.key === 'ArrowLeft' && selectedResultIndex > 0) {
+            viewResult(selectedResultIndex - 1);
+        } else if (e.key === 'ArrowRight') {
+            const total = visibleResults.length || currentResults.length;
+            if (selectedResultIndex < total - 1) viewResult(selectedResultIndex + 1);
+        }
+    });
+
+    // ============================================================
                                  // INIT
 
+    applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || 'light');
     renderLog();
     // Set initial results page to empty
     cardGrid.innerHTML = `<div class="result-card" style="grid-column:1/-1;padding:30px;text-align:center;color:var(--color-text-tertiary);">Submit a search to see results.</div>`;
