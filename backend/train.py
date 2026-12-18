@@ -403,6 +403,40 @@ def build_lr_scheduler(
     return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=1e-6)
 
 
+def export_torchscript_models(
+    sar_encoder: nn.Module,
+    optical_encoder: nn.Module,
+    export_dir: Path | None = None,
+) -> dict[str, str]:
+    """Trace and save SAR & Optical encoders to TorchScript (.ts) with parity verification."""
+    target_dir = Path(export_dir) if export_dir is not None else SAVE_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    sar_eval = copy.deepcopy(sar_encoder).to("cpu").eval()
+    opt_eval = copy.deepcopy(optical_encoder).to("cpu").eval()
+    example = torch.zeros((1, 3, 224, 224), dtype=torch.float32)
+
+    with torch.inference_mode():
+        sar_traced = torch.jit.trace(sar_eval, example)
+        opt_traced = torch.jit.trace(opt_eval, example)
+        sar_diff = float((sar_eval(example) - sar_traced(example)).abs().max().item())
+        opt_diff = float((opt_eval(example) - opt_traced(example)).abs().max().item())
+        if sar_diff > 1e-4 or opt_diff > 1e-4:
+            raise RuntimeError(
+                f"TorchScript parity check failed (sar_diff={sar_diff:.6f}, opt_diff={opt_diff:.6f})."
+            )
+
+    sar_ts_path = target_dir / "sar_encoder.ts"
+    opt_ts_path = target_dir / "optical_encoder.ts"
+    sar_traced.save(str(sar_ts_path))
+    opt_traced.save(str(opt_ts_path))
+    print(f"Exported TorchScript models to {sar_ts_path.name} & {opt_ts_path.name}")
+    return {
+        "sar_torchscript": str(sar_ts_path),
+        "optical_torchscript": str(opt_ts_path),
+    }
+
+
 def train(
     epochs: int = DEFAULT_EPOCHS,
     max_samples: int | None = MAX_TRAIN_SAMPLES,
@@ -421,6 +455,7 @@ def train(
     dropout: float = 0.0,
     hard_negative_beta: float = 0.0,
     ema_decay: float = 0.0,
+    export_torchscript: bool = False,
 ) -> dict[str, float]:
     if epochs < 1:
         raise ValueError("epochs must be at least 1.")
@@ -684,6 +719,11 @@ def train(
     with open(SAVE_DIR / "training_history.json", "w", encoding="utf-8") as f:
         json.dump(meta_report, f, indent=2)
 
+    if export_torchscript:
+        export_sar = sar_ema.shadow if sar_ema is not None else sar_encoder
+        export_opt = opt_ema.shadow if opt_ema is not None else optical_encoder
+        export_torchscript_models(export_sar, export_opt, export_dir=SAVE_DIR)
+
     print("Training completed. Checkpoints and training history saved to saved_model/")
     final_train_loss = history[-1]["train_loss"] if history else 0.0
     return best_metrics or {"train_loss": round(final_train_loss, 4)}
@@ -712,6 +752,7 @@ if __name__ == "__main__":
     parser.add_argument("--dropout", type=float, default=0.0, help="Projection head dropout probability")
     parser.add_argument("--hard-negative-beta", type=float, default=0.0, help="Hard-negative InfoNCE weighting factor (0 disables)")
     parser.add_argument("--ema-decay", type=float, default=0.0, help="Model EMA decay factor in (0, 1) (0 disables)")
+    parser.add_argument("--export-torchscript", action="store_true", help="Trace and save TorchScript (.ts) artifacts after training")
     parser.add_argument("--resume", action="store_true", help="Resume training from saved_model checkpoints")
     args = parser.parse_args()
 
@@ -760,4 +801,5 @@ if __name__ == "__main__":
         dropout=args.dropout,
         hard_negative_beta=args.hard_negative_beta,
         ema_decay=args.ema_decay,
+        export_torchscript=args.export_torchscript,
     )
