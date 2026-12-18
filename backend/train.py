@@ -94,7 +94,7 @@ def get_data_dirs() -> tuple[Path, Path]:
 
 
 class SAROpticalDataset(Dataset):
-    """Paired SAR and Optical dataset with optional geometric augmentation."""
+    """Paired SAR and Optical dataset with optional geometric & SAR speckle augmentation."""
 
     def __init__(
         self,
@@ -102,10 +102,12 @@ class SAROpticalDataset(Dataset):
         optical_dir: Path | str,
         files: list[str] | None = None,
         augment: bool = False,
+        sar_speckle_std: float = 0.0,
     ):
         self.sar_dir = Path(sar_dir)
         self.optical_dir = Path(optical_dir)
         self.augment = augment
+        self.sar_speckle_std = max(0.0, float(sar_speckle_std))
 
         if files is not None:
             self.files = sorted(files)
@@ -170,29 +172,62 @@ class SAROpticalDataset(Dataset):
             if random.random() < 0.5:
                 sar_source = sar_source.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
                 optical_source = optical_source.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+            rot_step = random.randint(0, 3)
+            if rot_step == 1:
+                sar_source = sar_source.transpose(Image.Transpose.ROTATE_90)
+                optical_source = optical_source.transpose(Image.Transpose.ROTATE_90)
+            elif rot_step == 2:
+                sar_source = sar_source.transpose(Image.Transpose.ROTATE_180)
+                optical_source = optical_source.transpose(Image.Transpose.ROTATE_180)
+            elif rot_step == 3:
+                sar_source = sar_source.transpose(Image.Transpose.ROTATE_270)
+                optical_source = optical_source.transpose(Image.Transpose.ROTATE_270)
 
         sar_img = self.transform_sar(sar_source)
         optical_img = self.transform_optical(optical_source)
 
+        if self.augment and self.sar_speckle_std > 0.0:
+            # Multiplicative speckle perturbation simulating radar coherence noise
+            noise = 1.0 + torch.randn_like(sar_img) * self.sar_speckle_std
+            sar_img = torch.clamp(sar_img * noise, -1.0, 1.0)
+
         return sar_img, optical_img, filename
 
 
-class Encoder(nn.Module):
-    def __init__(self, embedding_dim: int = 256):
-        super().__init__()
+def _build_resnet18_backbone(pretrained: bool = False) -> nn.Module:
+    if pretrained:
         try:
-            base = models.resnet18(weights=None)
-        except TypeError:
-            base = models.resnet18(pretrained=False)
+            weights = models.ResNet18_Weights.DEFAULT
+            return models.resnet18(weights=weights)
+        except AttributeError:
+            return models.resnet18(pretrained=True)
+    try:
+        return models.resnet18(weights=None)
+    except TypeError:
+        return models.resnet18(pretrained=False)
+
+
+class Encoder(nn.Module):
+    def __init__(
+        self,
+        embedding_dim: int = 256,
+        pretrained: bool = False,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        base = _build_resnet18_backbone(pretrained=pretrained)
         in_features = base.fc.in_features
         base.fc = nn.Identity()
 
         self.backbone = base
-        self.projector = nn.Sequential(
+        layers: list[nn.Module] = [
             nn.Linear(in_features, 512),
             nn.ReLU(),
-            nn.Linear(512, embedding_dim),
-        )
+        ]
+        if dropout > 0.0:
+            layers.append(nn.Dropout(p=dropout))
+        layers.append(nn.Linear(512, embedding_dim))
+        self.projector = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.backbone(x)
@@ -325,6 +360,9 @@ def train(
     early_stopping_patience: int | None = None,
     resume: bool = False,
     warmup_epochs: int = 0,
+    sar_speckle_std: float = 0.0,
+    pretrained: bool = False,
+    dropout: float = 0.0,
 ) -> dict[str, float]:
     if epochs < 1:
         raise ValueError("epochs must be at least 1.")
@@ -344,6 +382,10 @@ def train(
         raise ValueError("early_stopping_patience must be at least 1 when provided.")
     if warmup_epochs < 0:
         raise ValueError("warmup_epochs must be non-negative.")
+    if not math.isfinite(sar_speckle_std) or sar_speckle_std < 0:
+        raise ValueError("sar_speckle_std must be a finite non-negative number.")
+    if not math.isfinite(dropout) or not 0.0 <= dropout < 1.0:
+        raise ValueError("dropout must be in [0.0, 1.0).")
 
     set_random_seed(seed)
     sar_dir, optical_dir = get_data_dirs()
@@ -366,7 +408,13 @@ def train(
         f"Temp: {temperature}, GradClip: {grad_clip}, Augment: {augment}"
     )
 
-    train_dataset = SAROpticalDataset(sar_dir, optical_dir, files=train_files, augment=augment)
+    train_dataset = SAROpticalDataset(
+        sar_dir,
+        optical_dir,
+        files=train_files,
+        augment=augment,
+        sar_speckle_std=sar_speckle_std,
+    )
     train_loader = DataLoader(
         train_dataset,
         batch_size=min(batch_size, len(train_dataset)),
@@ -387,8 +435,14 @@ def train(
             pin_memory=PIN_MEMORY,
         )
 
-    sar_encoder = Encoder().to(DEVICE)
-    optical_encoder = Encoder().to(DEVICE)
+    sar_encoder = (
+        Encoder() if (not pretrained and dropout == 0.0)
+        else Encoder(pretrained=pretrained, dropout=dropout)
+    ).to(DEVICE)
+    optical_encoder = (
+        Encoder() if (not pretrained and dropout == 0.0)
+        else Encoder(pretrained=pretrained, dropout=dropout)
+    ).to(DEVICE)
 
     params = list(sar_encoder.parameters()) + list(optical_encoder.parameters())
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
@@ -574,6 +628,9 @@ if __name__ == "__main__":
         help="Stop early if validation loss does not improve for N epochs",
     )
     parser.add_argument("--warmup-epochs", type=int, default=0, help="Linear LR warmup epochs")
+    parser.add_argument("--sar-speckle", type=float, default=0.0, help="Multiplicative SAR speckle noise std during training")
+    parser.add_argument("--pretrained", action="store_true", help="Initialize ResNet18 backbones with ImageNet weights")
+    parser.add_argument("--dropout", type=float, default=0.0, help="Projection head dropout probability")
     parser.add_argument("--resume", action="store_true", help="Resume training from saved_model checkpoints")
     args = parser.parse_args()
 
@@ -595,6 +652,10 @@ if __name__ == "__main__":
         parser.error("--early-stopping-patience must be at least 1")
     if args.warmup_epochs < 0:
         parser.error("--warmup-epochs must be non-negative")
+    if args.sar_speckle < 0:
+        parser.error("--sar-speckle must be non-negative")
+    if not (0.0 <= args.dropout < 1.0):
+        parser.error("--dropout must be in [0.0, 1.0)")
 
     train(
         epochs=args.epochs,
@@ -609,4 +670,7 @@ if __name__ == "__main__":
         early_stopping_patience=args.early_stopping_patience,
         resume=args.resume,
         warmup_epochs=args.warmup_epochs,
+        sar_speckle_std=args.sar_speckle,
+        pretrained=args.pretrained,
+        dropout=args.dropout,
     )
