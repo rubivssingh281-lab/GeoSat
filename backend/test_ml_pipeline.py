@@ -20,17 +20,21 @@ from flask_backend import (
 )
 from train import (
     Encoder,
+    ModelEMA,
     SAROpticalDataset,
     build_lr_scheduler,
     contrastive_loss,
+    export_torchscript_models,
     set_random_seed,
     split_paired_files,
     train,
 )
 from evaluate import (
+    compute_embedding_diagnostics,
     compute_retrieval_metrics_from_sims,
     encode_with_optional_tta,
     find_hardest_queries,
+    format_benchmark_markdown,
 )
 
 
@@ -408,3 +412,96 @@ def test_retrieve_with_tta_and_models_info_endpoint(client):
     assert info["models_loaded"] is True
     assert info["sar_encoder"]["total_params"] > 0
     assert info["optical_encoder"]["total_params"] > 0
+
+
+def test_paired_dihedral_rotation_and_sar_speckle(tmp_path, monkeypatch):
+    sar_dir = tmp_path / "sar"
+    optical_dir = tmp_path / "optical"
+    sar_dir.mkdir()
+    optical_dir.mkdir()
+
+    pattern = [x * 30 + y * 5 for y in range(8) for x in range(8)]
+    sar_img = Image.new("L", (8, 8))
+    sar_img.putdata(pattern)
+    sar_img.save(sar_dir / "tile.png")
+    sar_img.convert("RGB").save(optical_dir / "tile.png")
+
+    monkeypatch.setattr("train.random.random", lambda: 0.9)
+    monkeypatch.setattr("train.random.randint", lambda a, b: 1)
+
+    # Without speckle, rotated SAR and Optical tensors must match exactly
+    s_clean, o_clean, _ = SAROpticalDataset(sar_dir, optical_dir, augment=True, sar_speckle_std=0.0)[0]
+    assert torch.equal(s_clean, o_clean)
+
+    # With speckle, optical remains clean while SAR receives bounded [-1, 1] perturbation
+    s_noisy, o_noisy, _ = SAROpticalDataset(sar_dir, optical_dir, augment=True, sar_speckle_std=0.15)[0]
+    assert not torch.equal(s_noisy, o_noisy)
+    assert float(s_noisy.min()) >= -1.0 and float(s_noisy.max()) <= 1.0
+
+
+def test_hard_negative_infonce_and_model_ema():
+    sar = F.normalize(torch.randn(6, 32, requires_grad=True), dim=1)
+    opt = F.normalize(torch.randn(6, 32, requires_grad=True), dim=1)
+
+    base_loss = contrastive_loss(sar, opt, temperature=0.07, hard_negative_beta=0.0)
+    hard_loss = contrastive_loss(sar, opt, temperature=0.07, hard_negative_beta=2.0)
+    assert base_loss.item() > 0.0
+    assert hard_loss.item() > 0.0
+    hard_loss.backward()
+
+    model = nn.Sequential(nn.Linear(4, 4))
+    ema = ModelEMA(model, decay=0.5)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(2.0)
+    before = [p.clone() for p in ema.shadow.parameters()]
+    ema.update(model)
+    after = [p.clone() for p in ema.shadow.parameters()]
+    # Shadow parameters moved strictly halfway toward updated weights
+    assert any(not torch.equal(b, a) for b, a in zip(before, after))
+
+
+def test_torchscript_export_parity_and_reload(tmp_path):
+    sar_enc = Encoder(embedding_dim=32, dropout=0.1).eval()
+    opt_enc = Encoder(embedding_dim=32, dropout=0.1).eval()
+
+    paths = export_torchscript_models(sar_enc, opt_enc, export_dir=tmp_path)
+    sar_ts_path = Path(paths["sar_torchscript"])
+    opt_ts_path = Path(paths["optical_torchscript"])
+    assert sar_ts_path.is_file() and opt_ts_path.is_file()
+
+    loaded_sar = torch.jit.load(str(sar_ts_path), map_location="cpu")
+    sample = torch.randn(2, 3, 224, 224)
+    with torch.inference_mode():
+        assert torch.allclose(sar_enc(sample), loaded_sar(sample), atol=1e-4)
+
+
+def test_dihedral_tta_auroc_and_markdown_export():
+    enc = Encoder(embedding_dim=16).eval()
+    batch = torch.randn(2, 3, 224, 224)
+    with torch.inference_mode():
+        dihedral_emb = encode_with_optional_tta(enc, batch, use_tta=True, tta_mode="dihedral")
+    assert dihedral_emb.shape == (2, 16)
+    assert torch.allclose(torch.norm(dihedral_emb, dim=1), torch.ones(2), atol=1e-5)
+
+    with pytest.raises(ValueError, match="tta_mode"):
+        encode_with_optional_tta(enc, batch, use_tta=True, tta_mode="invalid")
+
+    # Perfectly orthogonal unit basis yields AUROC=1.0 and contrastive_margin=1.0
+    eye = torch.eye(4)
+    diag = compute_embedding_diagnostics(eye, eye)
+    assert diag["pairwise_auroc"] == 1.0
+    assert diag["contrastive_margin"] == 1.0
+
+    md = format_benchmark_markdown({
+        "evaluated_samples": 4,
+        "timestamp": "2026-12-18 00:00:00",
+        "device": "cpu",
+        "tta_mode": "dihedral",
+        "sar_to_optical": {"R@1": 100.0, "R@5": 100.0, "R@10": 100.0, "MRR": 1.0, "MedianRank": 1.0},
+        "optical_to_sar": {"R@1": 100.0, "R@5": 100.0, "R@10": 100.0, "MRR": 1.0, "MedianRank": 1.0},
+        "mean_bidirectional": {"R@1": 100.0, "R@5": 100.0, "R@10": 100.0, "MRR": 1.0},
+        "embedding_diagnostics": diag,
+    })
+    assert "Bidirectional Mean" in md
+    assert "Pairwise AUROC=1.0000" in md

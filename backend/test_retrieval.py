@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import time
 from pathlib import Path
 import torch
 import torch.nn.functional as F
@@ -8,6 +9,7 @@ from PIL import Image
 from torchvision import transforms
 import matplotlib.pyplot as plt
 
+from evaluate import encode_with_optional_tta
 from train import Encoder, get_device
 
 DEVICE = get_device()
@@ -141,12 +143,21 @@ def retrieve_top_k(
     save_plot=None,
     min_score=None,
     use_best=False,
+    use_ema=False,
+    tta=False,
+    tta_mode='flip',
     json_out=None,
 ):
+    ema_sar = str(PROJECT_DIR / 'saved_model' / 'ema_sar_encoder.pth')
+    ema_opt = str(PROJECT_DIR / 'saved_model' / 'ema_optical_encoder.pth')
     best_sar = str(PROJECT_DIR / 'saved_model' / 'best_sar_encoder.pth')
     best_opt = str(PROJECT_DIR / 'saved_model' / 'best_optical_encoder.pth')
-    sar_ckpt = best_sar if use_best and os.path.exists(best_sar) else SAR_MODEL
-    opt_ckpt = best_opt if use_best and os.path.exists(best_opt) else OPTICAL_MODEL
+    if use_ema and os.path.exists(ema_sar) and os.path.exists(ema_opt):
+        sar_ckpt, opt_ckpt = ema_sar, ema_opt
+    elif use_best and os.path.exists(best_sar) and os.path.exists(best_opt):
+        sar_ckpt, opt_ckpt = best_sar, best_opt
+    else:
+        sar_ckpt, opt_ckpt = SAR_MODEL, OPTICAL_MODEL
 
     if not os.path.exists(sar_ckpt) or not os.path.exists(opt_ckpt):
         raise FileNotFoundError(
@@ -170,11 +181,18 @@ def retrieve_top_k(
     query_path = os.path.join(SAR_DIR, query_sar_file)
     query_img = load_image(query_path, transform_sar, 'L')
 
+    t_enc_start = time.perf_counter()
     with torch.inference_mode():
-        query_embedding = sar_encoder(query_img)
+        query_embedding = encode_with_optional_tta(
+            sar_encoder, query_img, use_tta=tta, tta_mode=tta_mode
+        )
+        encode_ms = round((time.perf_counter() - t_enc_start) * 1000, 2)
+
+        t_search_start = time.perf_counter()
         similarities = torch.matmul(query_embedding, optical_embeddings.T).squeeze(0)
         top_k = min(max(1, k), len(optical_files))
         top_scores, top_indices = torch.topk(similarities, top_k)
+        search_ms = round((time.perf_counter() - t_search_start) * 1000, 2)
 
     matches = []
     filtered_indices = []
@@ -188,7 +206,7 @@ def retrieve_top_k(
         })
         filtered_indices.append(idx)
 
-    print(f'Using device: {DEVICE}')
+    print(f'Using device: {DEVICE} (encode={encode_ms}ms, search={search_ms}ms)')
     print(f'Query SAR: {query_sar_file}')
     print('Top matches:')
     for item in matches:
@@ -198,7 +216,15 @@ def retrieve_top_k(
         out_path = Path(json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(
-            json.dumps({'query': query_sar_file, 'count': len(matches), 'results': matches}, indent=2),
+            json.dumps({
+                'query': query_sar_file,
+                'count': len(matches),
+                'encode_ms': encode_ms,
+                'search_ms': search_ms,
+                'tta': tta or tta_mode == 'dihedral',
+                'tta_mode': tta_mode if (tta or tta_mode == 'dihedral') else 'none',
+                'results': matches,
+            }, indent=2),
             encoding='utf-8',
         )
         print(f'Retrieval JSON exported to {json_out}')
@@ -275,6 +301,9 @@ if __name__ == '__main__':
     parser.add_argument('--save-plot', type=str, default=None, help='Save retrieval figure to file path')
     parser.add_argument('--min-score', type=float, default=None, help='Minimum cosine similarity threshold')
     parser.add_argument('--use-best', action='store_true', help='Use best_*.pth validation checkpoint if available')
+    parser.add_argument('--use-ema', action='store_true', help='Use ema_*.pth shadow checkpoint if available')
+    parser.add_argument('--tta', action='store_true', help='Enable Test-Time Augmentation for query encoding')
+    parser.add_argument('--tta-mode', choices=['flip', 'dihedral'], default='flip', help='TTA mode')
     parser.add_argument('--json-out', type=str, default=None, help='Export retrieval results to JSON file')
     args = parser.parse_args()
 
@@ -289,5 +318,8 @@ if __name__ == '__main__':
         save_plot=args.save_plot,
         min_score=args.min_score,
         use_best=args.use_best,
+        use_ema=args.use_ema,
+        tta=args.tta,
+        tta_mode=args.tta_mode,
         json_out=args.json_out,
     )
