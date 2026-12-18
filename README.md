@@ -107,15 +107,18 @@ When Layout A directories are not found, the scripts automatically fall back to 
 # Standard training with validation split and data augmentation
 python backend/train.py
 
-# Custom training hyperparameters with linear LR warmup
-python backend/train.py --epochs 15 --batch-size 64 --lr 1e-4 --warmup-epochs 2 --val-split 0.2 --seed 42
+# Custom training with linear LR warmup, hard-negative mining, Model EMA, and TorchScript export
+python backend/train.py --epochs 15 --batch-size 64 --lr 1e-4 --warmup-epochs 2 --hard-negative-beta 1.5 --ema-decay 0.995 --sar-speckle 0.05 --export-torchscript
 
 # Resume an interrupted run, training until a total of 15 epochs is reached
 python backend/train.py --epochs 15 --resume
 ```
 
 The script trains both encoders end-to-end using symmetric InfoNCE contrastive loss with modern ML pipeline optimizations:
-- **Satellite Data Augmentations**: Satellite imagery is reflection-invariant; random horizontal and vertical flips are applied during training.
+- **Satellite & SAR Augmentations**: Synchronized horizontal/vertical flips + 90° dihedral rotations plus optional multiplicative SAR speckle noise (`--sar-speckle`).
+- **Pretrained Initialization & Regularization**: Optional `--pretrained` ImageNet ResNet18 backbones and projection head `--dropout`.
+- **Hard-Negative Weighted InfoNCE**: Optional `--hard-negative-beta` importance-weights visually similar negative pairs (Robinson et al., 2021) for sharper cross-modal discrimination.
+- **Model EMA & TorchScript Export**: `--ema-decay` maintains shadow weights (`ema_*.pth`), and `--export-torchscript` exports parity-verified `*.ts` inference graphs.
 - **Cosine Annealing with Linear Warmup**: Optional `--warmup-epochs` linearly ramps up LR (`LinearLR`) before decaying smoothly via `CosineAnnealingLR` down to `1e-6`.
 - **Throughput Telemetry**: Logs `epoch_duration_sec` and `samples_per_sec` per epoch in `saved_model/training_history.json`.
 - **Validation Split & Best Checkpointing**: Evaluates validation loss and Recall@1/Recall@5 after each epoch, saving `best_sar_encoder.pth` and `best_optical_encoder.pth` whenever validation improves.
@@ -145,8 +148,8 @@ Evaluate model retrieval accuracy across bidirectional matching (SAR $\to$ Optic
 # Run formal cross-modal evaluation on the dataset
 python backend/evaluate.py
 
-# Evaluate using best validation checkpoint with Test-Time Augmentation (TTA)
-python backend/evaluate.py --use-best --tta --k-values 1 5 10 --save-json saved_model/evaluation_report.json
+# Evaluate using best/EMA checkpoint with 4-view dihedral TTA and Markdown summary export
+python backend/evaluate.py --use-ema --tta-mode dihedral --k-values 1 5 10 --export-md saved_model/evaluation_report.md
 ```
 
 **Evaluated Metrics & Diagnostics:**
@@ -154,7 +157,8 @@ python backend/evaluate.py --use-best --tta --k-values 1 5 10 --save-json saved_
 - **Mean Reciprocal Rank (MRR)**: Average reciprocal rank of the ground-truth target across all queries: $\frac{1}{N}\sum_{i=1}^N \frac{1}{\text{rank}_i}$.
 - **Mean Average Precision (mAP)**: Average precision score for cross-modal rankings.
 - **Median Rank (MedR)**: The median position of the target image across the entire archive.
-- **Test-Time Augmentation (`--tta`)**: Averages L2-normalized embeddings across original and horizontally flipped views.
+- **Test-Time Augmentation (`--tta`, `--tta-mode flip|dihedral`)**: Averages L2-normalized embeddings across 2-view flip or 4-view dihedral transformations.
+- **Pairwise AUROC & Separability Diagnostics**: Computes `positive_mean_cosine`, `negative_mean_cosine`, `contrastive_margin`, `pairwise_auroc`, and Wang-Isola uniformity.
 - **Hardest-Query Diagnostics**: Exports the top-5 lowest-ranked queries (`hardest_queries`) to `evaluation_report.json` for failure analysis.
 
 ---
@@ -185,6 +189,9 @@ python backend/test_retrieval.py --refresh-cache
 | `--k` | `5` | Number of top optical matches to return |
 | `--limit` | `2000` (CPU) / all (GPU) | Maximum number of optical images to index |
 | `--refresh-cache` | `false` | Force recomputation of optical embeddings |
+| `--tta` / `--tta-mode` | `false` / `flip` | Enable `flip` or `dihedral` TTA query encoding |
+| `--use-best` / `--use-ema` | `false` | Load validation best or EMA shadow checkpoints |
+| `--min-score` / `--json-out` | `None` | Filter by cosine threshold or export JSON timings |
 
 Results are displayed with match scores and visualised using `matplotlib`.
 
