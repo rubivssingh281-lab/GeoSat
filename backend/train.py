@@ -1,4 +1,5 @@
 import argparse
+import copy
 import json
 import math
 import os
@@ -236,16 +237,71 @@ class Encoder(nn.Module):
         return x
 
 
+def _weighted_infonce_direction(
+    sim_matrix: torch.Tensor,
+    temperature: float,
+    hard_negative_beta: float,
+) -> torch.Tensor:
+    n = sim_matrix.size(0)
+    logits = sim_matrix / temperature
+    if hard_negative_beta <= 0.0 or n <= 1:
+        labels = torch.arange(n, device=logits.device)
+        return F.cross_entropy(logits, labels)
+
+    # Hard-negative reweighting (Robinson et al., 2021) in log-space for AMP stability
+    neg_mask = ~torch.eye(n, dtype=torch.bool, device=logits.device)
+    neg_inf = torch.finfo(logits.dtype).min
+
+    log_weights = torch.full_like(logits, neg_inf)
+    log_weights[neg_mask] = (hard_negative_beta * sim_matrix.detach())[neg_mask]
+
+    weighted_neg_logits = torch.full_like(logits, neg_inf)
+    weighted_neg_logits[neg_mask] = (logits + log_weights)[neg_mask]
+
+    log_sum_weights = torch.logsumexp(log_weights, dim=1)
+    log_weighted_neg = torch.logsumexp(weighted_neg_logits, dim=1)
+    log_neg_term = math.log(n - 1) + log_weighted_neg - log_sum_weights
+
+    pos_logits = torch.diag(logits)
+    denom = torch.logaddexp(pos_logits, log_neg_term)
+    return (denom - pos_logits).mean()
+
+
 def contrastive_loss(
     sar_embed: torch.Tensor,
     optical_embed: torch.Tensor,
     temperature: float = 0.07,
+    hard_negative_beta: float = 0.0,
 ) -> torch.Tensor:
-    logits = torch.matmul(sar_embed, optical_embed.T) / temperature
-    labels = torch.arange(logits.size(0), device=logits.device)
-    loss_sar_to_optical = F.cross_entropy(logits, labels)
-    loss_optical_to_sar = F.cross_entropy(logits.T, labels)
+    sims = torch.matmul(sar_embed, optical_embed.T)
+    loss_sar_to_optical = _weighted_infonce_direction(sims, temperature, hard_negative_beta)
+    loss_optical_to_sar = _weighted_infonce_direction(sims.T, temperature, hard_negative_beta)
     return (loss_sar_to_optical + loss_optical_to_sar) / 2
+
+
+class ModelEMA:
+    """Exponential Moving Average (EMA) shadow weights for smoother validation & inference."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.995):
+        if not (0.0 < decay < 1.0):
+            raise ValueError("EMA decay must be strictly between 0.0 and 1.0.")
+        self.decay = float(decay)
+        self.shadow = copy.deepcopy(model).eval()
+        for param in self.shadow.parameters():
+            param.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        msd = model.state_dict()
+        for key, ema_val in self.shadow.state_dict().items():
+            model_val = msd[key].detach()
+            if ema_val.dtype.is_floating_point:
+                ema_val.mul_(self.decay).add_(model_val, alpha=1.0 - self.decay)
+            else:
+                ema_val.copy_(model_val)
+
+    def state_dict(self) -> dict[str, torch.Tensor]:
+        return self.shadow.state_dict()
 
 
 def evaluate_validation(
@@ -363,6 +419,8 @@ def train(
     sar_speckle_std: float = 0.0,
     pretrained: bool = False,
     dropout: float = 0.0,
+    hard_negative_beta: float = 0.0,
+    ema_decay: float = 0.0,
 ) -> dict[str, float]:
     if epochs < 1:
         raise ValueError("epochs must be at least 1.")
@@ -386,6 +444,10 @@ def train(
         raise ValueError("sar_speckle_std must be a finite non-negative number.")
     if not math.isfinite(dropout) or not 0.0 <= dropout < 1.0:
         raise ValueError("dropout must be in [0.0, 1.0).")
+    if not math.isfinite(hard_negative_beta) or hard_negative_beta < 0.0:
+        raise ValueError("hard_negative_beta must be a finite non-negative number.")
+    if not math.isfinite(ema_decay) or not 0.0 <= ema_decay < 1.0:
+        raise ValueError("ema_decay must be in [0.0, 1.0).")
 
     set_random_seed(seed)
     sar_dir, optical_dir = get_data_dirs()
@@ -451,6 +513,9 @@ def train(
     use_amp = DEVICE.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
+    sar_ema = ModelEMA(sar_encoder, decay=ema_decay) if ema_decay > 0.0 else None
+    opt_ema = ModelEMA(optical_encoder, decay=ema_decay) if ema_decay > 0.0 else None
+
     best_val_loss = float("inf")
     best_metrics: dict[str, float] = {}
     history: list[dict[str, float]] = []
@@ -508,7 +573,12 @@ def train(
             with torch.amp.autocast(device_type=DEVICE.type, enabled=use_amp):
                 sar_embed = sar_encoder(sar_imgs)
                 optical_embed = optical_encoder(optical_imgs)
-                loss = contrastive_loss(sar_embed, optical_embed, temperature=temperature)
+                loss = contrastive_loss(
+                    sar_embed,
+                    optical_embed,
+                    temperature=temperature,
+                    hard_negative_beta=hard_negative_beta,
+                )
 
             scaler.scale(loss).backward()
             if grad_clip > 0:
@@ -516,6 +586,10 @@ def train(
                 torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
             scaler.step(optimizer)
             scaler.update()
+
+            if sar_ema is not None and opt_ema is not None:
+                sar_ema.update(sar_encoder)
+                opt_ema.update(optical_encoder)
 
             total_loss += loss.item()
             pbar.set_postfix({"train_loss": f"{loss.item():.4f}"})
@@ -563,6 +637,9 @@ def train(
         # Standard checkpoints (backward-compatible)
         torch.save(sar_encoder.state_dict(), SAVE_DIR / "sar_encoder.pth")
         torch.save(optical_encoder.state_dict(), SAVE_DIR / "optical_encoder.pth")
+        if sar_ema is not None and opt_ema is not None:
+            torch.save(sar_ema.state_dict(), SAVE_DIR / "ema_sar_encoder.pth")
+            torch.save(opt_ema.state_dict(), SAVE_DIR / "ema_optical_encoder.pth")
         _atomic_torch_save({
             "format_version": 1,
             "completed_epoch": epoch + 1,
@@ -597,6 +674,8 @@ def train(
         "lr": lr,
         "temperature": temperature,
         "grad_clip": grad_clip,
+        "hard_negative_beta": hard_negative_beta,
+        "ema_decay": ema_decay,
         "val_split": val_split,
         "device": DEVICE.type,
         "best_metrics": best_metrics,
@@ -631,6 +710,8 @@ if __name__ == "__main__":
     parser.add_argument("--sar-speckle", type=float, default=0.0, help="Multiplicative SAR speckle noise std during training")
     parser.add_argument("--pretrained", action="store_true", help="Initialize ResNet18 backbones with ImageNet weights")
     parser.add_argument("--dropout", type=float, default=0.0, help="Projection head dropout probability")
+    parser.add_argument("--hard-negative-beta", type=float, default=0.0, help="Hard-negative InfoNCE weighting factor (0 disables)")
+    parser.add_argument("--ema-decay", type=float, default=0.0, help="Model EMA decay factor in (0, 1) (0 disables)")
     parser.add_argument("--resume", action="store_true", help="Resume training from saved_model checkpoints")
     args = parser.parse_args()
 
@@ -656,6 +737,10 @@ if __name__ == "__main__":
         parser.error("--sar-speckle must be non-negative")
     if not (0.0 <= args.dropout < 1.0):
         parser.error("--dropout must be in [0.0, 1.0)")
+    if args.hard_negative_beta < 0:
+        parser.error("--hard-negative-beta must be non-negative")
+    if not (0.0 <= args.ema_decay < 1.0):
+        parser.error("--ema-decay must be in [0.0, 1.0)")
 
     train(
         epochs=args.epochs,
@@ -673,4 +758,6 @@ if __name__ == "__main__":
         sar_speckle_std=args.sar_speckle,
         pretrained=args.pretrained,
         dropout=args.dropout,
+        hard_negative_beta=args.hard_negative_beta,
+        ema_decay=args.ema_decay,
     )
