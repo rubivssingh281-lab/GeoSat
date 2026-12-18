@@ -112,16 +112,29 @@ def compute_embedding_diagnostics(
 
     if n > 1:
         mask = ~torch.eye(n, dtype=torch.bool, device=sims.device)
-        neg_mean = float(sims[mask].mean().item())
+        neg_sims = sims[mask]
+        neg_mean = float(neg_sims.mean().item())
+        pos_std = float(pos_sims.std(unbiased=False).item())
+        neg_std = float(neg_sims.std(unbiased=False).item())
+        # Compute exact or subsampled Mann-Whitney pairwise AUROC cleanly in PyTorch
+        neg_sample = neg_sims[:4096] if neg_sims.numel() > 4096 else neg_sims
+        diff = pos_sims.unsqueeze(1) - neg_sample.unsqueeze(0)
+        auroc = float(((diff > 0).float() + 0.5 * (diff == 0).float()).mean().item())
     else:
         neg_mean = 0.0
+        pos_std = 0.0
+        neg_std = 0.0
+        auroc = 0.5
 
     alignment_l2 = float((sar_norm - opt_norm).pow(2).sum(dim=1).mean().item())
 
     return {
         "positive_mean_cosine": round(pos_mean, 4),
+        "positive_std_cosine": round(pos_std, 4),
         "negative_mean_cosine": round(neg_mean, 4),
+        "negative_std_cosine": round(neg_std, 4),
         "contrastive_margin": round(pos_mean - neg_mean, 4),
+        "pairwise_auroc": round(auroc, 4),
         "alignment_l2": round(alignment_l2, 4),
         "sar_uniformity": round(_compute_uniformity(sar_norm), 4),
         "optical_uniformity": round(_compute_uniformity(opt_norm), 4),
@@ -132,14 +145,26 @@ def encode_with_optional_tta(
     encoder: Encoder,
     batch_tensor: torch.Tensor,
     use_tta: bool = False,
+    tta_mode: str = "flip",
 ) -> torch.Tensor:
-    """Encode image batch with optional horizontal-flip Test-Time Augmentation (TTA)."""
+    """Encode image batch with optional 2-view flip or 4-view dihedral TTA."""
     emb = encoder(batch_tensor)
-    if not use_tta:
+    if not use_tta and tta_mode != "dihedral":
         return emb
-    flipped = torch.flip(batch_tensor, dims=[3])
-    emb_flip = encoder(flipped)
-    return F.normalize(emb + emb_flip, dim=1)
+
+    mode = tta_mode.strip().lower() if tta_mode else "flip"
+    if mode not in {"flip", "dihedral"}:
+        raise ValueError("tta_mode must be 'flip' or 'dihedral'.")
+
+    views = [
+        emb,
+        encoder(torch.flip(batch_tensor, dims=[3])),
+    ]
+    if mode == "dihedral":
+        views.append(encoder(torch.flip(batch_tensor, dims=[2])))
+        views.append(encoder(torch.rot90(batch_tensor, k=1, dims=(2, 3))))
+
+    return F.normalize(torch.stack(views, dim=0).mean(dim=0), dim=1)
 
 
 def find_hardest_queries(
@@ -181,6 +206,7 @@ def evaluate_cross_modal(
     batch_size: int = 32,
     k_values: tuple[int, ...] = (1, 5, 10),
     use_tta: bool = False,
+    tta_mode: str = "flip",
 ) -> dict[str, Any]:
     """Encode all paired images and evaluate both SAR->Optical and Optical->SAR cross-modal performance."""
     sar_encoder.eval()
@@ -206,8 +232,12 @@ def evaluate_cross_modal(
             sar_batch = torch.stack(sar_tensors).to(DEVICE)
             opt_batch = torch.stack(opt_tensors).to(DEVICE)
 
-            all_sar_emb.append(encode_with_optional_tta(sar_encoder, sar_batch, use_tta=use_tta).cpu())
-            all_opt_emb.append(encode_with_optional_tta(optical_encoder, opt_batch, use_tta=use_tta).cpu())
+            all_sar_emb.append(
+                encode_with_optional_tta(sar_encoder, sar_batch, use_tta=use_tta, tta_mode=tta_mode).cpu()
+            )
+            all_opt_emb.append(
+                encode_with_optional_tta(optical_encoder, opt_batch, use_tta=use_tta, tta_mode=tta_mode).cpu()
+            )
 
     sar_embeddings = torch.cat(all_sar_emb, dim=0)  # (N, D)
     opt_embeddings = torch.cat(all_opt_emb, dim=0)  # (N, D)
@@ -233,7 +263,8 @@ def evaluate_cross_modal(
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "evaluated_samples": len(files),
         "device": DEVICE.type,
-        "use_tta": use_tta,
+        "use_tta": use_tta or tta_mode == "dihedral",
+        "tta_mode": tta_mode if (use_tta or tta_mode == "dihedral") else "none",
         "elapsed_sec": elapsed_sec,
         "sar_to_optical": sar_to_optical,
         "optical_to_sar": optical_to_sar,
@@ -243,12 +274,50 @@ def evaluate_cross_modal(
     }
 
 
+def format_benchmark_markdown(report: dict[str, Any]) -> str:
+    """Format an evaluation report dictionary into a GitHub-flavored Markdown summary."""
+    s2o = report.get("sar_to_optical", {})
+    o2s = report.get("optical_to_sar", {})
+    mean = report.get("mean_bidirectional", {})
+    diag = report.get("embedding_diagnostics", {})
+
+    lines = [
+        f"## GeoSat Cross-Modal Retrieval Benchmark (N={report.get('evaluated_samples', 0)})",
+        f"- **Timestamp**: {report.get('timestamp', '—')} | **Device**: `{report.get('device', 'cpu')}` | **TTA**: `{report.get('tta_mode', 'none')}`",
+        "",
+        "| Direction | R@1 | R@5 | R@10 | MRR | MedR |",
+        "|---|---|---|---|---|---|",
+        f"| SAR -> Optical | {s2o.get('R@1', 0):.1f}% | {s2o.get('R@5', 0):.1f}% | {s2o.get('R@10', 0):.1f}% | {s2o.get('MRR', 0):.4f} | {s2o.get('MedianRank', 0):.1f} |",
+        f"| Optical -> SAR | {o2s.get('R@1', 0):.1f}% | {o2s.get('R@5', 0):.1f}% | {o2s.get('R@10', 0):.1f}% | {o2s.get('MRR', 0):.4f} | {o2s.get('MedianRank', 0):.1f} |",
+        f"| **Bidirectional Mean** | **{mean.get('R@1', 0):.1f}%** | **{mean.get('R@5', 0):.1f}%** | **{mean.get('R@10', 0):.1f}%** | **{mean.get('MRR', 0):.4f}** | — |",
+    ]
+    if diag:
+        lines.extend([
+            "",
+            f"- **Diagnostics**: PosCos={diag.get('positive_mean_cosine', 0):.4f} (±{diag.get('positive_std_cosine', 0):.4f}), "
+            f"NegCos={diag.get('negative_mean_cosine', 0):.4f}, Margin={diag.get('contrastive_margin', 0):.4f}, "
+            f"Pairwise AUROC={diag.get('pairwise_auroc', 0.5):.4f}",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def _select_eval_checkpoints(use_best: bool = False, use_ema: bool = False) -> tuple[Path, Path]:
+    if use_ema and (SAVE_DIR / "ema_sar_encoder.pth").exists() and (SAVE_DIR / "ema_optical_encoder.pth").exists():
+        return SAVE_DIR / "ema_sar_encoder.pth", SAVE_DIR / "ema_optical_encoder.pth"
+    if use_best and (SAVE_DIR / "best_sar_encoder.pth").exists() and (SAVE_DIR / "best_optical_encoder.pth").exists():
+        return SAVE_DIR / "best_sar_encoder.pth", SAVE_DIR / "best_optical_encoder.pth"
+    return SAVE_DIR / "sar_encoder.pth", SAVE_DIR / "optical_encoder.pth"
+
+
 def run_evaluation(
     limit: int | None = None,
     use_best: bool = False,
     k_values: tuple[int, ...] = (1, 5, 10),
     save_json: Path | None = None,
     use_tta: bool = False,
+    tta_mode: str = "flip",
+    use_ema: bool = False,
+    export_md: Path | None = None,
 ) -> dict[str, Any]:
     sar_dir, optical_dir = get_data_dirs()
 
@@ -269,8 +338,7 @@ def run_evaluation(
         common_files = common_files[:limit]
 
     # Select model checkpoints
-    sar_ckpt = SAVE_DIR / "best_sar_encoder.pth" if use_best and (SAVE_DIR / "best_sar_encoder.pth").exists() else SAVE_DIR / "sar_encoder.pth"
-    opt_ckpt = SAVE_DIR / "best_optical_encoder.pth" if use_best and (SAVE_DIR / "best_optical_encoder.pth").exists() else SAVE_DIR / "optical_encoder.pth"
+    sar_ckpt, opt_ckpt = _select_eval_checkpoints(use_best=use_best, use_ema=use_ema)
 
     if not sar_ckpt.exists() or not opt_ckpt.exists():
         raise FileNotFoundError(
@@ -285,7 +353,8 @@ def run_evaluation(
     load_model_weights(sar_encoder, sar_ckpt)
     load_model_weights(optical_encoder, opt_ckpt)
 
-    print(f"Evaluating {len(common_files)} cross-modal pairs on {DEVICE.type} (TTA={use_tta})...")
+    effective_tta = use_tta or tta_mode == "dihedral"
+    print(f"Evaluating {len(common_files)} cross-modal pairs on {DEVICE.type} (TTA={tta_mode if effective_tta else 'off'})...")
     report = evaluate_cross_modal(
         sar_encoder,
         optical_encoder,
@@ -293,7 +362,8 @@ def run_evaluation(
         optical_dir,
         common_files,
         k_values=k_values,
-        use_tta=use_tta,
+        use_tta=effective_tta,
+        tta_mode=tta_mode,
     )
 
     s2o = report["sar_to_optical"]
@@ -316,6 +386,7 @@ def run_evaluation(
             f" Diagnostics: PosCos={diag.get('positive_mean_cosine', 0):.4f}, "
             f"NegCos={diag.get('negative_mean_cosine', 0):.4f}, "
             f"Margin={diag.get('contrastive_margin', 0):.4f}, "
+            f"AUROC={diag.get('pairwise_auroc', 0.5):.4f}, "
             f"Uniformity(SAR/Opt)={diag.get('sar_uniformity', 0):.3f}/{diag.get('optical_uniformity', 0):.3f}"
         )
 
@@ -325,6 +396,11 @@ def run_evaluation(
         json.dump(report, f, indent=2)
     print(f"Benchmark results saved to: {target_json}")
 
+    if export_md is not None:
+        export_md.parent.mkdir(parents=True, exist_ok=True)
+        export_md.write_text(format_benchmark_markdown(report), encoding="utf-8")
+        print(f"Markdown report exported to: {export_md}")
+
     return report
 
 
@@ -332,9 +408,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Evaluate GeoSat Cross-Modal Retrieval.")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of evaluation images")
     parser.add_argument("--use-best", action="store_true", help="Use best_*.pth checkpoint if available")
+    parser.add_argument("--use-ema", action="store_true", help="Use ema_*.pth shadow checkpoint if available")
     parser.add_argument("--k-values", type=int, nargs="+", default=[1, 5, 10], help="Recall@K cutoffs")
     parser.add_argument("--save-json", type=Path, default=None, help="Output JSON benchmark path")
-    parser.add_argument("--tta", action="store_true", help="Enable horizontal-flip Test-Time Augmentation")
+    parser.add_argument("--export-md", type=Path, default=None, help="Export formatted Markdown benchmark summary")
+    parser.add_argument("--tta", action="store_true", help="Enable Test-Time Augmentation")
+    parser.add_argument("--tta-mode", choices=["flip", "dihedral"], default="flip", help="TTA augmentation strategy")
     args = parser.parse_args()
 
     run_evaluation(
@@ -343,4 +422,7 @@ if __name__ == "__main__":
         k_values=tuple(args.k_values),
         save_json=args.save_json,
         use_tta=args.tta,
+        tta_mode=args.tta_mode,
+        use_ema=args.use_ema,
+        export_md=args.export_md,
     )
