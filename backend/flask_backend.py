@@ -47,6 +47,9 @@ OPTICAL_MODEL = SAVE_DIR / "optical_encoder.pth"
 EMBEDDING_CACHE_PATH = SAVE_DIR / "optical_embeddings.pt"
 EMBEDDING_FILES_LIST = SAVE_DIR / "optical_files.txt"
 CACHE_METADATA_PATH = SAVE_DIR / "optical_cache.json"
+SAR_EMBEDDING_CACHE_PATH = SAVE_DIR / "sar_embeddings.pt"
+SAR_EMBEDDING_FILES_LIST = SAVE_DIR / "sar_files.txt"
+SAR_CACHE_METADATA_PATH = SAVE_DIR / "sar_cache.json"
 EVALUATION_REPORT_PATH = SAVE_DIR / "evaluation_report.json"
 
 EMBEDDING_DIM = 256
@@ -54,6 +57,7 @@ DEFAULT_TOP_K = 6
 MAX_TOP_K = 100
 MAX_BATCH_QUERIES = 50
 DEFAULT_LIMIT = 2000
+VALID_DIRECTIONS = frozenset({"sar_to_optical", "optical_to_sar"})
 VALID_IMAGE_EXTENSIONS = frozenset({
     ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff",
 })
@@ -83,6 +87,16 @@ _OPTICAL_CACHE: dict[str, Any] = {
     "files": None,
     "embeddings": None,
     "model_signature": None,
+}
+_SAR_CACHE: dict[str, Any] = {
+    "sar_dir": None,
+    "files": None,
+    "embeddings": None,
+    "model_signature": None,
+}
+_INDEX_CACHES: dict[str, dict[str, Any]] = {
+    "optical": _OPTICAL_CACHE,
+    "sar": _SAR_CACHE,
 }
 
 QUERY_METRICS: dict[str, Any] = {
@@ -488,6 +502,17 @@ def _parse_bool(value: Any, name: str = "refresh_cache") -> bool:
     raise ValueError(f"{name} must be a boolean ('true' or 'false').")
 
 
+def _parse_direction(value: Any) -> str:
+    if value is None:
+        return "sar_to_optical"
+    if not isinstance(value, str):
+        raise ValueError("direction must be 'sar_to_optical' or 'optical_to_sar'.")
+    cleaned = value.strip().lower()
+    if cleaned not in VALID_DIRECTIONS:
+        raise ValueError("direction must be 'sar_to_optical' or 'optical_to_sar'.")
+    return cleaned
+
+
 def get_data_dirs() -> tuple[Path | None, Path | None]:
     if SAR_DIR.is_dir() and OPTICAL_DIR.is_dir():
         return SAR_DIR, OPTICAL_DIR
@@ -692,32 +717,68 @@ def _atomic_save_tensor(path: Path, tensor: torch.Tensor) -> None:
         raise
 
 
+def _index_spec(kind: str) -> dict[str, Any]:
+    if kind == "optical":
+        return {
+            "dir_key": "optical_dir",
+            "sigs_key": "optical_file_signatures",
+            "mtime_key": "optical_model_mtime_ns",
+            "size_key": "optical_model_size",
+            "model_path": OPTICAL_MODEL,
+            "cache_path": EMBEDDING_CACHE_PATH,
+            "files_path": EMBEDDING_FILES_LIST,
+            "meta_path": CACHE_METADATA_PATH,
+            "pil_mode": "RGB",
+            "transform": TRANSFORM_OPTICAL,
+        }
+    if kind == "sar":
+        return {
+            "dir_key": "sar_dir",
+            "sigs_key": "sar_file_signatures",
+            "mtime_key": "sar_model_mtime_ns",
+            "size_key": "sar_model_size",
+            "model_path": SAR_MODEL,
+            "cache_path": SAR_EMBEDDING_CACHE_PATH,
+            "files_path": SAR_EMBEDDING_FILES_LIST,
+            "meta_path": SAR_CACHE_METADATA_PATH,
+            "pil_mode": "L",
+            "transform": TRANSFORM_SAR,
+        }
+    raise ValueError(f"Unsupported index kind: {kind}")
+
+
 def _set_memory_cache(
-    optical_dir: Path,
+    target_dir: Path,
     files: list[str],
     embeddings: torch.Tensor,
     model_sig: tuple[int, int] | None,
+    kind: str = "optical",
 ) -> torch.Tensor:
+    spec = _index_spec(kind)
+    cache_slot = _INDEX_CACHES[kind]
     device_embeddings = F.normalize(embeddings.to(device=DEVICE, dtype=torch.float32), dim=1)
-    _OPTICAL_CACHE["optical_dir"] = str(optical_dir.resolve())
-    _OPTICAL_CACHE["files"] = list(files)
-    _OPTICAL_CACHE["embeddings"] = device_embeddings
-    _OPTICAL_CACHE["model_signature"] = model_sig
+    cache_slot[spec["dir_key"]] = str(target_dir.resolve())
+    cache_slot["files"] = list(files)
+    cache_slot["embeddings"] = device_embeddings
+    cache_slot["model_signature"] = model_sig
     return device_embeddings
 
 
 def _get_memory_cache(
-    optical_dir: Path,
+    target_dir: Path,
     selected_files: list[str],
     model_sig: tuple[int, int] | None,
+    kind: str = "optical",
 ) -> tuple[list[str], torch.Tensor] | None:
-    cached_files = _OPTICAL_CACHE["files"]
-    cached_embeddings = _OPTICAL_CACHE["embeddings"]
+    spec = _index_spec(kind)
+    cache_slot = _INDEX_CACHES[kind]
+    cached_files = cache_slot["files"]
+    cached_embeddings = cache_slot["embeddings"]
     if (
         cached_files is None
         or cached_embeddings is None
-        or _OPTICAL_CACHE["optical_dir"] != str(optical_dir.resolve())
-        or _OPTICAL_CACHE["model_signature"] != model_sig
+        or cache_slot[spec["dir_key"]] != str(target_dir.resolve())
+        or cache_slot["model_signature"] != model_sig
     ):
         return None
     if len(cached_files) >= len(selected_files) and cached_files[:len(selected_files)] == selected_files:
@@ -731,10 +792,167 @@ def _is_memory_cache_loaded() -> bool:
 
 def clear_memory_cache() -> None:
     with _CACHE_LOCK:
-        _OPTICAL_CACHE["optical_dir"] = None
-        _OPTICAL_CACHE["files"] = None
-        _OPTICAL_CACHE["embeddings"] = None
-        _OPTICAL_CACHE["model_signature"] = None
+        for kind, cache_slot in _INDEX_CACHES.items():
+            spec = _index_spec(kind)
+            cache_slot[spec["dir_key"]] = None
+            cache_slot["files"] = None
+            cache_slot["embeddings"] = None
+            cache_slot["model_signature"] = None
+
+
+def _load_reusable_disk_rows(
+    kind: str,
+    target_dir: Path,
+    model_sig: tuple[int, int] | None,
+) -> dict[str, tuple[int, int, torch.Tensor]]:
+    """Return {filename: (mtime_ns, size, cpu_embedding_row)} for incremental cache sync."""
+    spec = _index_spec(kind)
+    cache_path: Path = spec["cache_path"]
+    files_path: Path = spec["files_path"]
+    meta_path: Path = spec["meta_path"]
+    if not (cache_path.exists() and files_path.exists() and meta_path.exists()):
+        return {}
+
+    try:
+        cached_files = [line for line in files_path.read_text(encoding="utf-8").splitlines() if line]
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(metadata, dict) or metadata.get(spec["dir_key"]) != str(target_dir.resolve()):
+            return {}
+        if metadata.get("embedding_dimension") != EMBEDDING_DIM:
+            return {}
+        if model_sig is not None:
+            if metadata.get(spec["mtime_key"]) != model_sig[0] or metadata.get(spec["size_key"]) != model_sig[1]:
+                return {}
+        sigs = metadata.get(spec["sigs_key"])
+        if not isinstance(sigs, list) or len(sigs) != len(cached_files):
+            return {}
+        disk_tensor = load_checkpoint(cache_path, map_location="cpu")
+        if (
+            not isinstance(disk_tensor, torch.Tensor)
+            or disk_tensor.ndim != 2
+            or disk_tensor.shape[0] != len(cached_files)
+            or disk_tensor.shape[1] != EMBEDDING_DIM
+        ):
+            return {}
+    except Exception:
+        return {}
+
+    reusable: dict[str, tuple[int, int, torch.Tensor]] = {}
+    for idx, (fname, rec) in enumerate(zip(cached_files, sigs)):
+        if isinstance(rec, dict) and rec.get("filename") == fname:
+            reusable[fname] = (int(rec.get("mtime_ns", -1)), int(rec.get("size", -1)), disk_tensor[idx])
+    return reusable
+
+
+def build_embedding_database(
+    kind: str,
+    encoder: Encoder,
+    target_dir: Path,
+    files: list[str],
+    limit: int | None = None,
+    refresh_cache: bool = False,
+) -> tuple[list[str], torch.Tensor]:
+    """Build or incrementally sync embeddings for either 'optical' or 'sar' archives."""
+    spec = _index_spec(kind)
+    selected_files = files[:limit] if limit is not None else list(files)
+    if not selected_files:
+        raise RuntimeError(f"No {kind} images available to index in {target_dir}")
+
+    model_sig = _file_signature(spec["model_path"])
+
+    with _CACHE_LOCK:
+        if not refresh_cache:
+            memory_hit = _get_memory_cache(target_dir, selected_files, model_sig, kind=kind)
+            if memory_hit is not None:
+                return memory_hit
+
+            if kind == "optical":
+                cached_files = _read_disk_cache_manifest(selected_files, target_dir)
+                if cached_files is not None:
+                    try:
+                        disk_embeddings = load_checkpoint(spec["cache_path"], map_location="cpu")
+                    except Exception:
+                        logger.warning("Failed to load cached embeddings from disk; rebuilding cache.")
+                        disk_embeddings = None
+                    if (
+                        isinstance(disk_embeddings, torch.Tensor)
+                        and disk_embeddings.ndim == 2
+                        and disk_embeddings.shape[0] == len(cached_files)
+                        and disk_embeddings.shape[1] == EMBEDDING_DIM
+                    ):
+                        device_embeddings = _set_memory_cache(
+                            target_dir, cached_files, disk_embeddings, model_sig, kind=kind
+                        )
+                        return selected_files, device_embeddings[:len(selected_files)]
+
+        started_at = time.perf_counter()
+        reusable_rows = {} if refresh_cache else _load_reusable_disk_rows(kind, target_dir, model_sig)
+
+        # Stat current files and determine which need encoding
+        current_sigs: list[tuple[str, int, int]] = []
+        missing_indices: list[int] = []
+        ordered_rows: list[torch.Tensor | None] = [None] * len(selected_files)
+
+        for idx, filename in enumerate(selected_files):
+            sig = _file_signature(target_dir / filename)
+            if sig is None:
+                raise RuntimeError(f"Failed to stat indexed {kind} image '{filename}'.")
+            current_sigs.append((filename, sig[0], sig[1]))
+            cached_entry = reusable_rows.get(filename)
+            if cached_entry is not None and cached_entry[0] == sig[0] and cached_entry[1] == sig[1]:
+                ordered_rows[idx] = cached_entry[2]
+            else:
+                missing_indices.append(idx)
+
+        if missing_indices:
+            logger.info(
+                "Encoding %d/%d %s images (reused %d cached embeddings)...",
+                len(missing_indices),
+                len(selected_files),
+                kind,
+                len(selected_files) - len(missing_indices),
+            )
+            with torch.inference_mode():
+                for start in range(0, len(missing_indices), BATCH_SIZE):
+                    batch_idxs = missing_indices[start:start + BATCH_SIZE]
+                    batch_images = []
+                    for pos in batch_idxs:
+                        filename = selected_files[pos]
+                        try:
+                            with Image.open(target_dir / filename) as img:
+                                batch_images.append(spec["transform"](img.convert(spec["pil_mode"])))
+                        except (OSError, UnidentifiedImageError) as exc:
+                            raise RuntimeError(f"Failed to read {kind} image '{filename}': {exc}") from exc
+
+                    batch_tensor = torch.stack(batch_images).to(DEVICE)
+                    encoded_batch = encoder(batch_tensor).cpu()
+                    for pos, row_emb in zip(batch_idxs, encoded_batch):
+                        ordered_rows[pos] = row_emb
+
+        cpu_embeddings = torch.stack([row for row in ordered_rows if row is not None], dim=0)
+
+        file_signatures_meta = [
+            {"filename": fname, "mtime_ns": mtime_ns, "size": fsize}
+            for fname, mtime_ns, fsize in current_sigs
+        ]
+        metadata = {
+            spec["dir_key"]: str(target_dir.resolve()),
+            "embedding_dimension": int(cpu_embeddings.shape[1]),
+            "count": len(selected_files),
+            spec["sigs_key"]: file_signatures_meta,
+            spec["mtime_key"]: model_sig[0] if model_sig is not None else None,
+            spec["size_key"]: model_sig[1] if model_sig is not None else None,
+        }
+
+        _atomic_save_tensor(spec["cache_path"], cpu_embeddings)
+        _atomic_write_text(spec["files_path"], "\n".join(selected_files) + "\n")
+        _atomic_write_text(spec["meta_path"], json.dumps(metadata, indent=2) + "\n")
+
+        device_embeddings = _set_memory_cache(target_dir, selected_files, cpu_embeddings, model_sig, kind=kind)
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+        logger.info("Synced %d %s embeddings in %.2f ms", len(selected_files), kind, elapsed_ms)
+
+        return selected_files, device_embeddings
 
 
 def build_optical_database(
@@ -744,93 +962,14 @@ def build_optical_database(
     limit: int | None = None,
     refresh_cache: bool = False,
 ) -> tuple[list[str], torch.Tensor]:
-    selected_files = files[:limit] if limit is not None else list(files)
-    if not selected_files:
-        raise RuntimeError(f"No optical images available to index in {optical_dir}")
-
-    model_sig = _file_signature(OPTICAL_MODEL)
-
-    with _CACHE_LOCK:
-        if not refresh_cache:
-            memory_hit = _get_memory_cache(optical_dir, selected_files, model_sig)
-            if memory_hit is not None:
-                return memory_hit
-
-            cached_files = _read_disk_cache_manifest(selected_files, optical_dir)
-            if cached_files is not None:
-                try:
-                    disk_embeddings = load_checkpoint(EMBEDDING_CACHE_PATH, map_location="cpu")
-                except Exception:
-                    logger.warning("Failed to load cached embeddings from disk; rebuilding cache.")
-                    disk_embeddings = None
-
-                if (
-                    isinstance(disk_embeddings, torch.Tensor)
-                    and disk_embeddings.ndim == 2
-                    and disk_embeddings.shape[0] == len(cached_files)
-                    and disk_embeddings.shape[1] == EMBEDDING_DIM
-                ):
-                    logger.info(
-                        "Loaded %d optical embeddings from disk cache into %s memory",
-                        len(cached_files),
-                        DEVICE.type,
-                    )
-                    device_embeddings = _set_memory_cache(
-                        optical_dir, cached_files, disk_embeddings, model_sig
-                    )
-                    return selected_files, device_embeddings[:len(selected_files)]
-
-        logger.info("Computing optical embeddings for %d images...", len(selected_files))
-        started_at = time.perf_counter()
-        embedding_batches: list[torch.Tensor] = []
-
-        with torch.inference_mode():
-            for start in range(0, len(selected_files), BATCH_SIZE):
-                batch_files = selected_files[start:start + BATCH_SIZE]
-                batch_images = []
-
-                for filename in batch_files:
-                    image_path = optical_dir / filename
-                    try:
-                        with Image.open(image_path) as img:
-                            batch_images.append(TRANSFORM_OPTICAL(img.convert("RGB")))
-                    except (OSError, UnidentifiedImageError) as exc:
-                        raise RuntimeError(f"Failed to read optical image '{filename}': {exc}") from exc
-
-                batch_tensor = torch.stack(batch_images).to(DEVICE)
-                embedding_batches.append(optical_encoder(batch_tensor).cpu())
-
-        cpu_embeddings = torch.cat(embedding_batches, dim=0)
-
-        optical_file_signatures = []
-        for filename in selected_files:
-            signature = _file_signature(optical_dir / filename)
-            if signature is None:
-                raise RuntimeError(f"Failed to stat indexed optical image '{filename}'.")
-            optical_file_signatures.append({
-                "filename": filename,
-                "mtime_ns": signature[0],
-                "size": signature[1],
-            })
-
-        metadata = {
-            "optical_dir": str(optical_dir.resolve()),
-            "embedding_dimension": int(cpu_embeddings.shape[1]),
-            "count": len(selected_files),
-            "optical_file_signatures": optical_file_signatures,
-            "optical_model_mtime_ns": model_sig[0] if model_sig is not None else None,
-            "optical_model_size": model_sig[1] if model_sig is not None else None,
-        }
-
-        _atomic_save_tensor(EMBEDDING_CACHE_PATH, cpu_embeddings)
-        _atomic_write_text(EMBEDDING_FILES_LIST, "\n".join(selected_files) + "\n")
-        _atomic_write_text(CACHE_METADATA_PATH, json.dumps(metadata, indent=2) + "\n")
-
-        device_embeddings = _set_memory_cache(optical_dir, selected_files, cpu_embeddings, model_sig)
-        elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
-        logger.info("Built and cached %d optical embeddings in %.2f ms", len(selected_files), elapsed_ms)
-
-        return selected_files, device_embeddings
+    return build_embedding_database(
+        kind="optical",
+        encoder=optical_encoder,
+        target_dir=optical_dir,
+        files=files,
+        limit=limit,
+        refresh_cache=refresh_cache,
+    )
 
 
 def score_to_percent(score: float | torch.Tensor) -> int:
@@ -853,11 +992,13 @@ def _encode_sar_batch(
 
 
 def encode_query_image(
-    sar_encoder: Encoder,
-    sar_dir: Path,
+    encoder: Encoder,
+    query_dir: Path,
     query_file: str | None = None,
     uploaded_file: Any = None,
     tta: bool = False,
+    pil_mode: str = "L",
+    transform: Any = TRANSFORM_SAR,
 ) -> tuple[str, torch.Tensor]:
     if uploaded_file is not None:
         raw_name = getattr(uploaded_file, "filename", None) or "uploaded_query"
@@ -874,25 +1015,25 @@ def encode_query_image(
 
         try:
             with Image.open(uploaded_file) as img:
-                tensor = TRANSFORM_SAR(img.convert("L")).unsqueeze(0).to(DEVICE)
+                tensor = transform(img.convert(pil_mode)).unsqueeze(0).to(DEVICE)
         except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
             raise ValueError("Uploaded file is not a valid or readable image.") from exc
     else:
         if not query_file:
             raise ValueError("Provide query_file or upload an image file.")
 
-        image_path = resolve_safe_image_path(sar_dir, query_file)
+        image_path = resolve_safe_image_path(query_dir, query_file)
         if image_path is None:
             raise FileNotFoundError(f"Query image not found: {query_file}")
 
         try:
             with Image.open(image_path) as img:
-                tensor = TRANSFORM_SAR(img.convert("L")).unsqueeze(0).to(DEVICE)
+                tensor = transform(img.convert(pil_mode)).unsqueeze(0).to(DEVICE)
         except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
             raise ValueError(f"Query image '{query_file}' could not be decoded.") from exc
         query_name = query_file
 
-    embedding = _encode_sar_batch(sar_encoder, tensor, tta=tta)
+    embedding = _encode_sar_batch(encoder, tensor, tta=tta)
     return query_name, embedding
 
 
@@ -904,9 +1045,11 @@ def retrieve_matches(
     refresh_cache: bool = False,
     min_score: float | None = None,
     tta: bool = False,
+    direction: str = "sar_to_optical",
 ) -> tuple[str, list[dict[str, Any]]]:
     k = _parse_int(k, "k", min_value=1, max_value=MAX_TOP_K)
     limit = _parse_limit(limit)
+    direction = _parse_direction(direction)
 
     sar_dir, optical_dir = get_data_dirs()
     if sar_dir is None or optical_dir is None:
@@ -914,24 +1057,38 @@ def retrieve_matches(
             "Dataset not found. Add data/SAR + data/Optical or data/Paired_SAR_Optical_images."
         )
 
-    optical_files = list_images(optical_dir)
-    if not optical_files:
-        raise RuntimeError(f"No optical images found in {optical_dir}")
-
     sar_encoder, optical_encoder = load_models()
 
+    if direction == "sar_to_optical":
+        query_dir, target_dir = sar_dir, optical_dir
+        query_encoder, target_encoder = sar_encoder, optical_encoder
+        query_mode, query_transform = "L", TRANSFORM_SAR
+        target_kind = "optical"
+    else:
+        query_dir, target_dir = optical_dir, sar_dir
+        query_encoder, target_encoder = optical_encoder, sar_encoder
+        query_mode, query_transform = "RGB", TRANSFORM_OPTICAL
+        target_kind = "sar"
+
+    target_files = list_images(target_dir)
+    if not target_files:
+        raise RuntimeError(f"No {target_kind} images found in {target_dir}")
+
     query_name, query_embedding = encode_query_image(
-        sar_encoder,
-        sar_dir,
+        query_encoder,
+        query_dir,
         query_file=query_file,
         uploaded_file=uploaded_file,
         tta=tta,
+        pil_mode=query_mode,
+        transform=query_transform,
     )
 
-    indexed_files, optical_embeddings = build_optical_database(
-        optical_encoder,
-        optical_dir,
-        optical_files,
+    indexed_files, target_embeddings = build_embedding_database(
+        kind=target_kind,
+        encoder=target_encoder,
+        target_dir=target_dir,
+        files=target_files,
         limit=limit,
         refresh_cache=refresh_cache,
     )
@@ -939,7 +1096,7 @@ def retrieve_matches(
     with torch.inference_mode():
         similarities = torch.matmul(
             query_embedding,
-            optical_embeddings.to(device=DEVICE, dtype=query_embedding.dtype).T,
+            target_embeddings.to(device=DEVICE, dtype=query_embedding.dtype).T,
         ).squeeze(0)
         top_k = min(k, len(indexed_files))
         top_scores, top_indices = torch.topk(similarities, top_k)
@@ -955,7 +1112,7 @@ def retrieve_matches(
             "filename": filename,
             "score": round(score_val, 6),
             "match_percent": score_to_percent(score_val),
-            "image_url": f"/api/image/optical/{filename}",
+            "image_url": f"/api/image/{target_kind}/{filename}",
         })
 
     return query_name, results
@@ -968,6 +1125,7 @@ def retrieve_matches_batch(
     refresh_cache: bool = False,
     min_score: float | None = None,
     tta: bool = False,
+    direction: str = "sar_to_optical",
 ) -> list[dict[str, Any]]:
     """Execute parallel batch cross-modal retrieval across multiple query images."""
     if not query_files:
@@ -977,6 +1135,7 @@ def retrieve_matches_batch(
 
     k = _parse_int(k, "k", min_value=1, max_value=MAX_TOP_K)
     limit = _parse_limit(limit)
+    direction = _parse_direction(direction)
 
     sar_dir, optical_dir = get_data_dirs()
     if sar_dir is None or optical_dir is None:
@@ -984,16 +1143,28 @@ def retrieve_matches_batch(
             "Dataset not found. Add data/SAR + data/Optical or data/Paired_SAR_Optical_images."
         )
 
-    optical_files = list_images(optical_dir)
-    if not optical_files:
-        raise RuntimeError(f"No optical images found in {optical_dir}")
-
     sar_encoder, optical_encoder = load_models()
 
-    indexed_files, optical_embeddings = build_optical_database(
-        optical_encoder,
-        optical_dir,
-        optical_files,
+    if direction == "sar_to_optical":
+        query_dir, target_dir = sar_dir, optical_dir
+        query_encoder, target_encoder = sar_encoder, optical_encoder
+        query_mode, query_transform = "L", TRANSFORM_SAR
+        target_kind = "optical"
+    else:
+        query_dir, target_dir = optical_dir, sar_dir
+        query_encoder, target_encoder = optical_encoder, sar_encoder
+        query_mode, query_transform = "RGB", TRANSFORM_OPTICAL
+        target_kind = "sar"
+
+    target_files = list_images(target_dir)
+    if not target_files:
+        raise RuntimeError(f"No {target_kind} images found in {target_dir}")
+
+    indexed_files, target_embeddings = build_embedding_database(
+        kind=target_kind,
+        encoder=target_encoder,
+        target_dir=target_dir,
+        files=target_files,
         limit=limit,
         refresh_cache=refresh_cache,
     )
@@ -1004,23 +1175,23 @@ def retrieve_matches_batch(
         if not isinstance(q_file, str) or not q_file.strip():
             raise ValueError(f"Invalid query filename: '{q_file}'.")
         clean_name = q_file.strip()
-        image_path = resolve_safe_image_path(sar_dir, clean_name)
+        image_path = resolve_safe_image_path(query_dir, clean_name)
         if image_path is None:
             raise FileNotFoundError(f"Query image not found: {clean_name}")
 
         try:
             with Image.open(image_path) as img:
-                query_tensors.append(TRANSFORM_SAR(img.convert("L")))
+                query_tensors.append(query_transform(img.convert(query_mode)))
                 valid_names.append(clean_name)
         except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
             raise ValueError(f"Query image '{clean_name}' could not be decoded.") from exc
 
-    batch_sar = torch.stack(query_tensors).to(DEVICE)
-    sar_embeddings = _encode_sar_batch(sar_encoder, batch_sar, tta=tta)
+    batch_tensor = torch.stack(query_tensors).to(DEVICE)
+    query_embeddings = _encode_sar_batch(query_encoder, batch_tensor, tta=tta)
     with torch.inference_mode():
         sim_matrix = torch.matmul(
-            sar_embeddings,
-            optical_embeddings.to(device=DEVICE, dtype=sar_embeddings.dtype).T,
+            query_embeddings,
+            target_embeddings.to(device=DEVICE, dtype=query_embeddings.dtype).T,
         )
         top_k = min(k, len(indexed_files))
         top_scores, top_indices = torch.topk(sim_matrix, top_k, dim=1)
@@ -1041,7 +1212,7 @@ def retrieve_matches_batch(
                 "filename": filename,
                 "score": round(score_val, 6),
                 "match_percent": score_to_percent(score_val),
-                "image_url": f"/api/image/optical/{filename}",
+                "image_url": f"/api/image/{target_kind}/{filename}",
             })
 
         batch_output.append({
@@ -1388,7 +1559,14 @@ def cache_invalidate():
     disk_removed = False
     if clear_disk:
         with _CACHE_LOCK:
-            for artifact in (EMBEDDING_CACHE_PATH, EMBEDDING_FILES_LIST, CACHE_METADATA_PATH):
+            for artifact in (
+                EMBEDDING_CACHE_PATH,
+                EMBEDDING_FILES_LIST,
+                CACHE_METADATA_PATH,
+                SAR_EMBEDDING_CACHE_PATH,
+                SAR_EMBEDDING_FILES_LIST,
+                SAR_CACHE_METADATA_PATH,
+            ):
                 if artifact.exists():
                     artifact.unlink()
                     disk_removed = True
@@ -1493,6 +1671,7 @@ def retrieve():
         limit = _parse_limit(payload.get("limit", DEFAULT_LIMIT))
         refresh_cache = _parse_bool(payload.get("refresh_cache", False), "refresh_cache")
         tta = _parse_bool(payload.get("tta", False), "tta")
+        direction = _parse_direction(payload.get("direction"))
         min_score_val = payload.get("min_score")
         min_score = (
             _parse_float(min_score_val, "min_score", min_value=-1.0, max_value=1.0)
@@ -1512,6 +1691,7 @@ def retrieve():
             refresh_cache=refresh_cache,
             min_score=min_score,
             tta=tta,
+            direction=direction,
         )
     except (TypeError, ValueError) as exc:
         _record_query_result(success=False)
@@ -1533,6 +1713,7 @@ def retrieve():
 
     return jsonify({
         "query": query_name,
+        "direction": direction,
         "count": len(results),
         "results": results,
         "tta": tta,
@@ -1573,6 +1754,7 @@ def retrieve_batch():
         limit = _parse_limit(payload.get("limit", DEFAULT_LIMIT))
         refresh_cache = _parse_bool(payload.get("refresh_cache", False), "refresh_cache")
         tta = _parse_bool(payload.get("tta", False), "tta")
+        direction = _parse_direction(payload.get("direction"))
 
         min_score_val = payload.get("min_score")
         min_score = (
@@ -1592,6 +1774,7 @@ def retrieve_batch():
             refresh_cache=refresh_cache,
             min_score=min_score,
             tta=tta,
+            direction=direction,
         )
     except (TypeError, ValueError) as exc:
         _record_query_result(success=False)
@@ -1609,6 +1792,7 @@ def retrieve_batch():
 
     return jsonify({
         "total_queries": len(batch_results),
+        "direction": direction,
         "results": batch_results,
         "tta": tta,
         "database_connected": True,
