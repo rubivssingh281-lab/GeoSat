@@ -41,6 +41,7 @@ GeoSat trains two ResNet18-based encoder networks — one for SAR imagery and on
 │   ├── test_retrieval.py             # CLI retrieval evaluation script
 │   ├── test_security.py              # Automated cybersecurity test suite
 │   ├── test_ml_pipeline.py           # Automated ML pipeline & batch retrieval test suite
+│   ├── test_api_cache.py             # Bidirectional API, incremental & LRU cache tests
 │   ├── test_frontend_contract.py     # Frontend DOM ID and API route contract tests
 │   └── requirements.txt              # Backend dependencies
 ├── frontend/
@@ -213,13 +214,15 @@ The API runs at `http://127.0.0.1:5000` by default.
 |---|---|---|
 | `GET` | `/api/health` | Health check and device info |
 | `GET` | `/api/status` | Dataset, model, cache status, and benchmark report |
-| `GET` | `/api/metrics` | In-process query counts, batch metrics, and latency |
+| `GET` | `/api/metrics` | In-process query counts, LRU cache hit-rate, and latency percentiles |
 | `GET` | `/api/models/info` | Model backbone, parameter counts, and checkpoint metadata |
 | `GET` | `/api/images/<kind>` | List images (`sar` or `optical`) |
 | `GET` | `/api/image/<kind>/<filename>` | Serve an individual image |
-| `POST` | `/api/retrieve` | Single-query SAR-to-optical retrieval with optional `min_score` and `tta` |
-| `POST` | `/api/retrieve/batch` | Parallel vectorized batch retrieval with optional `min_score` and `tta` |
+| `POST` | `/api/retrieve` | Bidirectional retrieval (`sar_to_optical` / `optical_to_sar`) with `min_score`, `tta`, `rerank`, and LRU caching |
+| `POST` | `/api/retrieve/batch` | Parallel vectorized batch retrieval with `direction`, `min_score`, and `tta` |
+| `POST` | `/api/embeddings/encode` | Return 256-D L2-normalized embedding vector for a SAR or optical image |
 | `GET/POST`| `/api/cache/warmup` | Pre-load models and embeddings into memory cache |
+| `POST` | `/api/cache/invalidate` | Clear in-memory (and optional disk) embedding & LRU query caches (Auth required) |
 
 ### Retrieval request
 
@@ -306,7 +309,7 @@ saved_model/optical_embeddings.pt   # Embedding tensor
 saved_model/optical_files.txt       # Corresponding filename index
 ```
 
-Subsequent runs load from cache automatically, provided the file list has not changed. Use `--refresh-cache` (CLI) or `"refresh_cache": true` (API) to invalidate and rebuild.
+Subsequent runs load from cache automatically and **incrementally sync** only newly added or modified files (reusing unchanged embedding rows). Use `--refresh-cache` (CLI) or `"refresh_cache": true` (API) to force a full rebuild. Repeat identical `/api/retrieve` queries are served directly from an in-memory **LRU query cache** (`GEOSAT_QUERY_CACHE_SIZE`, default 128).
 
 ---
 
