@@ -1106,6 +1106,7 @@ def retrieve_matches(
     min_score: float | None = None,
     tta: bool = False,
     direction: str = "sar_to_optical",
+    rerank: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     k = _parse_int(k, "k", min_value=1, max_value=MAX_TOP_K)
     limit = _parse_limit(limit)
@@ -1154,10 +1155,16 @@ def retrieve_matches(
     )
 
     with torch.inference_mode():
-        similarities = torch.matmul(
-            query_embedding,
-            target_embeddings.to(device=DEVICE, dtype=query_embedding.dtype).T,
-        ).squeeze(0)
+        target_device_embs = target_embeddings.to(device=DEVICE, dtype=query_embedding.dtype)
+        similarities = torch.matmul(query_embedding, target_device_embs.T).squeeze(0)
+        if rerank and len(indexed_files) >= 3:
+            # Query-expansion re-ranking: blend query with softmax-weighted top-3 target matches
+            top_m = min(3, len(indexed_files))
+            init_scores, init_indices = torch.topk(similarities, top_m)
+            weights = F.softmax(init_scores * 10.0, dim=0).unsqueeze(0)
+            neighbor_vec = torch.matmul(weights, target_device_embs[init_indices])
+            expanded_query = F.normalize(0.7 * query_embedding + 0.3 * neighbor_vec, dim=1)
+            similarities = torch.matmul(expanded_query, target_device_embs.T).squeeze(0)
         top_k = min(k, len(indexed_files))
         top_scores, top_indices = torch.topk(similarities, top_k)
 
@@ -1731,6 +1738,7 @@ def retrieve():
         limit = _parse_limit(payload.get("limit", DEFAULT_LIMIT))
         refresh_cache = _parse_bool(payload.get("refresh_cache", False), "refresh_cache")
         tta = _parse_bool(payload.get("tta", False), "tta")
+        rerank = _parse_bool(payload.get("rerank", False), "rerank")
         direction = _parse_direction(payload.get("direction"))
         min_score_val = payload.get("min_score")
         min_score = (
@@ -1765,6 +1773,7 @@ def retrieve():
                 limit,
                 min_score,
                 tta,
+                rerank,
                 t_count,
                 m_sig,
             )
@@ -1784,6 +1793,7 @@ def retrieve():
                 min_score=min_score,
                 tta=tta,
                 direction=direction,
+                rerank=rerank,
             )
             if cache_key is not None:
                 QUERY_CACHE.put(cache_key, (query_name, results))
@@ -1811,8 +1821,91 @@ def retrieve():
         "count": len(results),
         "results": results,
         "tta": tta,
+        "rerank": rerank,
         "cache_hit": cache_hit,
         "database_connected": True,
+        "latency_ms": latency_ms,
+    })
+
+
+@app.route("/api/embeddings/encode", methods=["POST", "OPTIONS"])
+def encode_embedding_endpoint():
+    if request.method == "OPTIONS":
+        return jsonify({"status": "ok"})
+
+    allowed, retry_after = RATE_LIMITER.is_allowed()
+    if not allowed:
+        resp = problem_response(
+            429,
+            "Too Many Requests",
+            "Too many requests. Please slow down.",
+            retry_after=retry_after,
+        )
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+
+    try:
+        uploaded_file = request.files.get("file")
+        if uploaded_file is not None:
+            payload: dict[str, Any] = request.form.to_dict()
+        elif request.is_json:
+            parsed_json = request.get_json(silent=True)
+            if not isinstance(parsed_json, dict):
+                raise ValueError("JSON request body must be an object.")
+            payload = parsed_json
+        else:
+            payload = request.form.to_dict()
+
+        kind = str(payload.get("kind", "sar")).strip().lower()
+        if kind not in {"sar", "optical"}:
+            raise ValueError("kind must be 'sar' or 'optical'.")
+        tta = _parse_bool(payload.get("tta", False), "tta")
+        filename = payload.get("filename") or payload.get("query_file")
+        if uploaded_file is None and not filename:
+            raise ValueError("Provide filename or upload an image file.")
+        if uploaded_file is not None and not uploaded_file.filename:
+            raise ValueError("Uploaded file must have a filename.")
+    except (TypeError, ValueError) as exc:
+        return problem_response(400, "Bad Request", str(exc))
+
+    sar_dir, optical_dir = get_data_dirs()
+    if sar_dir is None or optical_dir is None:
+        return problem_response(404, "Not Found", "Dataset directories not found.")
+
+    started_at = time.perf_counter()
+    try:
+        sar_encoder, optical_encoder = load_models()
+        if kind == "sar":
+            encoder, q_dir, mode, transform = sar_encoder, sar_dir, "L", TRANSFORM_SAR
+        else:
+            encoder, q_dir, mode, transform = optical_encoder, optical_dir, "RGB", TRANSFORM_OPTICAL
+
+        query_name, emb = encode_query_image(
+            encoder,
+            q_dir,
+            query_file=filename,
+            uploaded_file=uploaded_file,
+            tta=tta,
+            pil_mode=mode,
+            transform=transform,
+        )
+    except (TypeError, ValueError) as exc:
+        return problem_response(400, "Bad Request", str(exc))
+    except FileNotFoundError as exc:
+        return problem_response(404, "Not Found", str(exc))
+    except Exception:
+        logger.exception("Embedding encode failed")
+        return problem_response(500, "Internal Server Error", "Internal server error during encoding.")
+
+    vec = emb.squeeze(0).detach().cpu()
+    latency_ms = round((time.perf_counter() - started_at) * 1000, 2)
+    return jsonify({
+        "kind": kind,
+        "query": query_name,
+        "embedding_dimension": int(vec.numel()),
+        "l2_norm": round(float(torch.norm(vec).item()), 6),
+        "tta": tta,
+        "embedding": [round(float(v), 6) for v in vec.tolist()],
         "latency_ms": latency_ms,
     })
 
@@ -1849,6 +1942,7 @@ def retrieve_batch():
         limit = _parse_limit(payload.get("limit", DEFAULT_LIMIT))
         refresh_cache = _parse_bool(payload.get("refresh_cache", False), "refresh_cache")
         tta = _parse_bool(payload.get("tta", False), "tta")
+        rerank = _parse_bool(payload.get("rerank", False), "rerank")
         direction = _parse_direction(payload.get("direction"))
 
         min_score_val = payload.get("min_score")
