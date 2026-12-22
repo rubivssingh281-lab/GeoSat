@@ -5,7 +5,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -109,6 +109,64 @@ QUERY_METRICS: dict[str, Any] = {
     "recent_latency_ms": deque(maxlen=50),
 }
 SERVER_STARTED_AT = time.monotonic()
+
+
+QUERY_CACHE_SIZE = max(0, int(os.environ.get("GEOSAT_QUERY_CACHE_SIZE", 128)))
+
+
+class LRUQueryCache:
+    """Thread-safe LRU cache for retrieval query responses."""
+
+    def __init__(self, max_entries: int = 128):
+        self.max_entries = max(0, int(max_entries))
+        self._store: OrderedDict[tuple[Any, ...], tuple[str, list[dict[str, Any]]]] = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[Any, ...]) -> tuple[str, list[dict[str, Any]]] | None:
+        if self.max_entries == 0:
+            return None
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                self._misses += 1
+                return None
+            self._store.move_to_end(key)
+            self._hits += 1
+            query_name, results = entry
+            return query_name, [dict(item) for item in results]
+
+    def put(self, key: tuple[Any, ...], value: tuple[str, list[dict[str, Any]]]) -> None:
+        if self.max_entries == 0:
+            return
+        query_name, results = value
+        cloned = (query_name, [dict(item) for item in results])
+        with self._lock:
+            if key in self._store:
+                self._store.move_to_end(key)
+            self._store[key] = cloned
+            while len(self._store) > self.max_entries:
+                self._store.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            total = self._hits + self._misses
+            hit_rate = round((self._hits / total) * 100.0, 2) if total > 0 else 0.0
+            return {
+                "size": len(self._store),
+                "max_entries": self.max_entries,
+                "hits": self._hits,
+                "misses": self._misses,
+                "hit_rate_percent": hit_rate,
+            }
+
+
+QUERY_CACHE = LRUQueryCache(max_entries=QUERY_CACHE_SIZE)
 
 
 class SlidingWindowRateLimiter:
@@ -414,6 +472,7 @@ def metrics_snapshot() -> dict[str, Any]:
         "p95_latency_ms": _percentile(sorted_latencies, 95.0),
         "p99_latency_ms": _percentile(sorted_latencies, 99.0),
         "uptime_seconds": round(time.monotonic() - SERVER_STARTED_AT, 2),
+        "query_cache": QUERY_CACHE.stats(),
     }
 
 
@@ -798,6 +857,7 @@ def clear_memory_cache() -> None:
             cache_slot["files"] = None
             cache_slot["embeddings"] = None
             cache_slot["model_signature"] = None
+    QUERY_CACHE.clear()
 
 
 def _load_reusable_disk_rows(
@@ -1682,17 +1742,51 @@ def retrieve():
         return problem_response(400, "Bad Request", str(exc))
 
     started_at = time.perf_counter()
+    cache_hit = False
+    cache_key: tuple[Any, ...] | None = None
+
+    if refresh_cache:
+        QUERY_CACHE.clear()
+    elif uploaded_file is None and query_file:
+        sar_dir, optical_dir = get_data_dirs()
+        q_dir = sar_dir if direction == "sar_to_optical" else optical_dir
+        t_dir = optical_dir if direction == "sar_to_optical" else sar_dir
+        q_path = resolve_safe_image_path(q_dir, query_file)
+        q_sig = _file_signature(q_path) if q_path is not None else None
+        t_kind = "optical" if direction == "sar_to_optical" else "sar"
+        m_sig = _file_signature(_index_spec(t_kind)["model_path"])
+        t_count = len(list_images(t_dir))
+        if q_sig is not None:
+            cache_key = (
+                direction,
+                query_file,
+                q_sig,
+                k,
+                limit,
+                min_score,
+                tta,
+                t_count,
+                m_sig,
+            )
+
     try:
-        query_name, results = retrieve_matches(
-            query_file=query_file,
-            uploaded_file=uploaded_file,
-            k=k,
-            limit=limit,
-            refresh_cache=refresh_cache,
-            min_score=min_score,
-            tta=tta,
-            direction=direction,
-        )
+        cached_hit = QUERY_CACHE.get(cache_key) if cache_key is not None else None
+        if cached_hit is not None:
+            query_name, results = cached_hit
+            cache_hit = True
+        else:
+            query_name, results = retrieve_matches(
+                query_file=query_file,
+                uploaded_file=uploaded_file,
+                k=k,
+                limit=limit,
+                refresh_cache=refresh_cache,
+                min_score=min_score,
+                tta=tta,
+                direction=direction,
+            )
+            if cache_key is not None:
+                QUERY_CACHE.put(cache_key, (query_name, results))
     except (TypeError, ValueError) as exc:
         _record_query_result(success=False)
         return problem_response(400, "Bad Request", str(exc))
@@ -1717,6 +1811,7 @@ def retrieve():
         "count": len(results),
         "results": results,
         "tta": tta,
+        "cache_hit": cache_hit,
         "database_connected": True,
         "latency_ms": latency_ms,
     })
