@@ -282,7 +282,41 @@ class UserStore:
                         password_hash TEXT NOT NULL,
                         role TEXT NOT NULL DEFAULT 'analyst',
                         is_active INTEGER NOT NULL DEFAULT 1,
+                        token_version INTEGER NOT NULL DEFAULT 1,
                         created_at REAL NOT NULL
+                    )
+                    """
+                )
+                cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(users)").fetchall()
+                }
+                if "token_version" not in cols:
+                    conn.execute(
+                        "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"
+                    )
+
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS revoked_tokens (
+                        jti TEXT PRIMARY KEY,
+                        exp INTEGER NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS api_keys (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL,
+                        key_prefix TEXT NOT NULL UNIQUE,
+                        key_hash TEXT NOT NULL,
+                        label TEXT NOT NULL DEFAULT 'default',
+                        scopes TEXT NOT NULL DEFAULT 'read,retrieve',
+                        is_revoked INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        last_used_at REAL,
+                        FOREIGN KEY (user_id) REFERENCES users(id)
                     )
                     """
                 )
@@ -309,8 +343,8 @@ class UserStore:
                 try:
                     cursor = conn.execute(
                         """
-                        INSERT INTO users (username, password_hash, role, is_active, created_at)
-                        VALUES (?, ?, ?, 1, ?)
+                        INSERT INTO users (username, password_hash, role, is_active, token_version, created_at)
+                        VALUES (?, ?, ?, 1, 1, ?)
                         """,
                         (clean_user, pw_hash, role, created_at),
                     )
@@ -323,6 +357,7 @@ class UserStore:
             "id": user_id,
             "username": clean_user,
             "role": role,
+            "token_version": 1,
             "created_at": created_at,
         }
 
@@ -337,7 +372,7 @@ class UserStore:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT id, username, password_hash, role, is_active, created_at
+                SELECT id, username, password_hash, role, is_active, token_version, created_at
                 FROM users
                 WHERE username = ? COLLATE NOCASE
                 """,
@@ -356,6 +391,7 @@ class UserStore:
             "id": row["id"],
             "username": row["username"],
             "role": row["role"],
+            "token_version": int(row["token_version"]),
             "created_at": row["created_at"],
         }
 
@@ -364,7 +400,7 @@ class UserStore:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT id, username, role, is_active, created_at
+                SELECT id, username, role, is_active, token_version, created_at
                 FROM users
                 WHERE username = ? COLLATE NOCASE
                 """,
@@ -376,7 +412,254 @@ class UserStore:
             "id": row["id"],
             "username": row["username"],
             "role": row["role"],
+            "token_version": int(row["token_version"]),
             "created_at": row["created_at"],
+        }
+
+    def change_password(self, username: str, current_password: str, new_password: str) -> int:
+        """Rotate password and increment token_version to invalidate all prior sessions."""
+        if not isinstance(current_password, str) or not current_password:
+            raise ValueError("Current password is required.")
+        validate_password_strength(new_password)
+        if hmac.compare_digest(current_password.encode("utf-8"), new_password.encode("utf-8")):
+            raise ValueError("New password must differ from the current password.")
+
+        user = self.authenticate_user(username, current_password)
+        if user is None:
+            raise TokenError("Current password is incorrect.")
+
+        new_hash = hash_password(new_password)
+        new_version = int(user["token_version"]) + 1
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET password_hash = ?, token_version = ?
+                    WHERE id = ?
+                    """,
+                    (new_hash, new_version, user["id"]),
+                )
+                conn.commit()
+        return new_version
+
+    def list_users(self) -> list[dict[str, Any]]:
+        self.ensure_initialized()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, username, role, is_active, token_version, created_at
+                FROM users
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "username": row["username"],
+                "role": row["role"],
+                "is_active": bool(row["is_active"]),
+                "token_version": int(row["token_version"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def update_user(
+        self,
+        username: str,
+        *,
+        role: str | None = None,
+        is_active: bool | None = None,
+    ) -> dict[str, Any] | None:
+        if role is not None and role not in VALID_ROLES:
+            raise ValueError(f"Role must be one of {sorted(VALID_ROLES)}.")
+
+        self.ensure_initialized()
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT id, username, role, is_active, token_version, created_at
+                    FROM users
+                    WHERE username = ? COLLATE NOCASE
+                    """,
+                    (username,),
+                ).fetchone()
+                if row is None:
+                    return None
+
+                next_role = role if role is not None else row["role"]
+                next_active = int(is_active) if is_active is not None else int(row["is_active"])
+                next_version = int(row["token_version"]) + 1
+
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET role = ?, is_active = ?, token_version = ?
+                    WHERE id = ?
+                    """,
+                    (next_role, next_active, next_version, row["id"]),
+                )
+                conn.commit()
+
+        return {
+            "id": row["id"],
+            "username": row["username"],
+            "role": next_role,
+            "is_active": bool(next_active),
+            "token_version": next_version,
+            "created_at": row["created_at"],
+        }
+
+    def revoke_jti(self, jti: str, exp: int) -> None:
+        self.ensure_initialized()
+        now = int(time.time())
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute("DELETE FROM revoked_tokens WHERE exp <= ?", (now,))
+                conn.execute(
+                    "INSERT OR REPLACE INTO revoked_tokens (jti, exp) VALUES (?, ?)",
+                    (jti, int(exp)),
+                )
+                conn.commit()
+
+    def is_jti_revoked(self, jti: str) -> bool:
+        self.ensure_initialized()
+        now = int(time.time())
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT exp FROM revoked_tokens WHERE jti = ?",
+                    (jti,),
+                ).fetchone()
+        if row is None:
+            return False
+        return int(row["exp"]) > now
+
+    def create_api_key(
+        self,
+        username: str,
+        label: str = "default",
+        scopes: tuple[str, ...] = ("read", "retrieve"),
+    ) -> tuple[str, dict[str, Any]]:
+        clean_label = (label or "default").strip()[:64] or "default"
+        user = self.get_user(username)
+        if user is None:
+            raise TokenError("User account not found or inactive.")
+
+        prefix = f"gsat_{secrets.token_hex(4)}"
+        raw_secret = secrets.token_urlsafe(24)
+        raw_key = f"{prefix}.{raw_secret}"
+        key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        scopes_str = ",".join(sorted({s.strip().lower() for s in scopes if s.strip()})) or "read,retrieve"
+        created_at = time.time()
+
+        self.ensure_initialized()
+        with self._lock:
+            with self._connect() as conn:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO api_keys (user_id, key_prefix, key_hash, label, scopes, is_revoked, created_at)
+                    VALUES (?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (user["id"], prefix, key_hash, clean_label, scopes_str, created_at),
+                )
+                conn.commit()
+                key_id = cursor.lastrowid
+
+        return raw_key, {
+            "id": key_id,
+            "key_prefix": prefix,
+            "label": clean_label,
+            "scopes": scopes_str.split(","),
+            "created_at": created_at,
+        }
+
+    def list_api_keys(self, username: str) -> list[dict[str, Any]]:
+        user = self.get_user(username)
+        if user is None:
+            return []
+        self.ensure_initialized()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, key_prefix, label, scopes, is_revoked, created_at, last_used_at
+                FROM api_keys
+                WHERE user_id = ?
+                ORDER BY id DESC
+                """,
+                (user["id"],),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "key_prefix": row["key_prefix"],
+                "label": row["label"],
+                "scopes": row["scopes"].split(",") if row["scopes"] else [],
+                "is_revoked": bool(row["is_revoked"]),
+                "created_at": row["created_at"],
+                "last_used_at": row["last_used_at"],
+            }
+            for row in rows
+        ]
+
+    def revoke_api_key(self, username: str, key_id: int) -> bool:
+        user = self.get_user(username)
+        if user is None:
+            return False
+        self.ensure_initialized()
+        with self._lock:
+            with self._connect() as conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE api_keys
+                    SET is_revoked = 1
+                    WHERE id = ? AND user_id = ? AND is_revoked = 0
+                    """,
+                    (int(key_id), user["id"]),
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+
+    def verify_api_key(self, raw_key: str) -> dict[str, Any]:
+        if not raw_key or not isinstance(raw_key, str) or "." not in raw_key:
+            raise TokenError("Invalid API key format.")
+        prefix = raw_key.split(".", 1)[0].strip()
+        if not prefix.startswith("gsat_"):
+            raise TokenError("Invalid API key prefix.")
+
+        self.ensure_initialized()
+        candidate_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT k.id, k.key_prefix, k.key_hash, k.scopes, k.is_revoked,
+                           u.username, u.role, u.is_active, u.token_version
+                    FROM api_keys k
+                    JOIN users u ON u.id = k.user_id
+                    WHERE k.key_prefix = ?
+                    """,
+                    (prefix,),
+                ).fetchone()
+                if row is None or row["is_revoked"] or not row["is_active"]:
+                    raise TokenError("API key is invalid or revoked.")
+                if not hmac.compare_digest(candidate_hash, row["key_hash"]):
+                    raise TokenError("Invalid API key.")
+                conn.execute(
+                    "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
+                    (time.time(), row["id"]),
+                )
+                conn.commit()
+
+        return {
+            "sub": row["username"],
+            "role": row["role"],
+            "ver": int(row["token_version"]),
+            "auth_method": "api_key",
+            "key_prefix": row["key_prefix"],
+            "scopes": row["scopes"].split(",") if row["scopes"] else [],
         }
 
 
@@ -414,7 +697,18 @@ class SecurityAuditLog:
             entry["detail"],
         )
 
-    def recent(self, limit: int = 50) -> list[dict[str, Any]]:
+    def recent(
+        self,
+        limit: int = 50,
+        event: str | None = None,
+        username: str | None = None,
+    ) -> list[dict[str, Any]]:
         with self._lock:
             items = list(self._events)
+        if event:
+            event_clean = event.strip().upper()
+            items = [item for item in items if item["event"].upper() == event_clean]
+        if username:
+            user_clean = username.strip().lower()
+            items = [item for item in items if item["username"].lower() == user_clean]
         return items[-max(1, limit) :][::-1]
