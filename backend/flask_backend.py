@@ -218,8 +218,13 @@ RATE_LIMITER = SlidingWindowRateLimiter(requests_per_minute=RATE_LIMIT_PER_MINUT
 
 AUTH_DB_PATH = Path(os.environ.get("GEOSAT_AUTH_DB", str(BASE_DIR / "geosat_auth.db")))
 AUTH_TOKEN_TTL = max(60, int(os.environ.get("GEOSAT_AUTH_TTL_SECONDS", 3600)))
+AUTH_REFRESH_TTL = max(300, int(os.environ.get("GEOSAT_REFRESH_TTL_SECONDS", 86400 * 7)))
 USER_STORE = UserStore(AUTH_DB_PATH)
-TOKEN_MANAGER = TokenManager(ttl_seconds=AUTH_TOKEN_TTL)
+TOKEN_MANAGER = TokenManager(
+    ttl_seconds=AUTH_TOKEN_TTL,
+    refresh_ttl_seconds=AUTH_REFRESH_TTL,
+    revocation_store=USER_STORE,
+)
 LOGIN_TRACKER = LoginAttemptTracker(max_attempts=5, window_seconds=300.0, lockout_seconds=300.0)
 SECURITY_AUDIT = SecurityAuditLog()
 
@@ -1376,7 +1381,11 @@ def auth_register():
     except ValueError as exc:
         return problem_response(400, "Bad Request", str(exc))
 
-    token, exp = TOKEN_MANAGER.issue_token(user["username"], role=user["role"])
+    token_pair = TOKEN_MANAGER.issue_token_pair(
+        user["username"],
+        role=user["role"],
+        token_version=user["token_version"],
+    )
     SECURITY_AUDIT.record(
         "REGISTER",
         username=user["username"],
@@ -1386,10 +1395,8 @@ def auth_register():
     )
 
     return jsonify({
-        "access_token": token,
+        **token_pair,
         "token_type": "Bearer",
-        "expires_in": TOKEN_MANAGER.ttl_seconds,
-        "expires_at": exp,
         "user": {
             "username": user["username"],
             "role": user["role"],
@@ -1460,7 +1467,11 @@ def auth_login():
         return problem_response(401, "Unauthorized", "Invalid username or password.")
 
     LOGIN_TRACKER.record_success(user["username"], client_ip)
-    token, exp = TOKEN_MANAGER.issue_token(user["username"], role=user["role"])
+    token_pair = TOKEN_MANAGER.issue_token_pair(
+        user["username"],
+        role=user["role"],
+        token_version=user["token_version"],
+    )
     SECURITY_AUDIT.record(
         "LOGIN_SUCCESS",
         username=user["username"],
@@ -1469,10 +1480,60 @@ def auth_login():
     )
 
     return jsonify({
-        "access_token": token,
+        **token_pair,
         "token_type": "Bearer",
-        "expires_in": TOKEN_MANAGER.ttl_seconds,
-        "expires_at": exp,
+        "user": {
+            "username": user["username"],
+            "role": user["role"],
+        },
+    })
+
+
+@app.route("/api/auth/refresh", methods=["POST", "OPTIONS"])
+def auth_refresh():
+    if request.method == "OPTIONS":
+        return jsonify({"status": "ok"})
+
+    if not request.is_json:
+        return problem_response(400, "Bad Request", "Request body must be JSON.")
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return problem_response(400, "Bad Request", "Request JSON body must be an object.")
+
+    raw_refresh = payload.get("refresh_token")
+    client_ip = SlidingWindowRateLimiter.get_client_ip()
+    req_id = getattr(request, "request_id", None)
+
+    try:
+        claims = TOKEN_MANAGER.verify_token(raw_refresh, expected_use="refresh")
+        user = USER_STORE.get_user(claims.get("sub", ""))
+        if user is None or int(claims.get("ver", 1)) != int(user["token_version"]):
+            raise TokenError("Refresh token is no longer valid for this account.")
+    except TokenError as exc:
+        SECURITY_AUDIT.record(
+            "TOKEN_REFRESH_DENIED",
+            client_ip=client_ip,
+            request_id=req_id,
+            detail=str(exc),
+        )
+        return problem_response(401, "Unauthorized", str(exc))
+
+    # Single-use rotation: revoke the consumed refresh token JTI before issuing a fresh pair
+    TOKEN_MANAGER.revoke_token(claims["jti"], int(claims["exp"]))
+    new_pair = TOKEN_MANAGER.issue_token_pair(
+        user["username"],
+        role=user["role"],
+        token_version=user["token_version"],
+    )
+    SECURITY_AUDIT.record(
+        "TOKEN_REFRESH",
+        username=user["username"],
+        client_ip=client_ip,
+        request_id=req_id,
+    )
+    return jsonify({
+        **new_pair,
+        "token_type": "Bearer",
         "user": {
             "username": user["username"],
             "role": user["role"],

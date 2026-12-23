@@ -111,24 +111,42 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 
 class TokenManager:
-    """Stateless HMAC-SHA256 signed bearer token manager with server-side revocation."""
+    """Stateless HMAC-SHA256 signed bearer token manager with persistent revocation & refresh rotation."""
 
-    def __init__(self, secret: str | None = None, ttl_seconds: int = 3600):
+    def __init__(
+        self,
+        secret: str | None = None,
+        ttl_seconds: int = 3600,
+        refresh_ttl_seconds: int = 86400 * 7,
+        revocation_store: Any = None,
+    ):
         raw_secret = secret or os.environ.get("GEOSAT_AUTH_SECRET") or secrets.token_urlsafe(32)
         self._secret = raw_secret.encode("utf-8")
         self.ttl_seconds = max(60, int(ttl_seconds))
+        self.refresh_ttl_seconds = max(300, int(refresh_ttl_seconds))
+        self._revocation_store = revocation_store
         self._revoked: dict[str, int] = {}
         self._lock = threading.Lock()
 
-    def issue_token(self, username: str, role: str = "analyst") -> tuple[str, int]:
+    def issue_token(
+        self,
+        username: str,
+        role: str = "analyst",
+        token_version: int = 1,
+        token_use: str = "access",
+        ttl_override: int | None = None,
+    ) -> tuple[str, int]:
         now = int(time.time())
-        exp = now + self.ttl_seconds
+        ttl = self.ttl_seconds if ttl_override is None else max(60, int(ttl_override))
+        exp = now + ttl
         jti = secrets.token_urlsafe(16)
 
         header = {"alg": "HS256", "typ": "JWT"}
         payload = {
             "sub": username,
             "role": role,
+            "ver": int(token_version),
+            "use": token_use,
             "jti": jti,
             "iat": now,
             "exp": exp,
@@ -140,7 +158,36 @@ class TokenManager:
         token = f"{header_b64}.{payload_b64}.{_b64url_encode(sig)}"
         return token, exp
 
-    def verify_token(self, token: str) -> dict[str, Any]:
+    def issue_token_pair(
+        self,
+        username: str,
+        role: str = "analyst",
+        token_version: int = 1,
+    ) -> dict[str, Any]:
+        access_token, access_exp = self.issue_token(
+            username,
+            role=role,
+            token_version=token_version,
+            token_use="access",
+            ttl_override=self.ttl_seconds,
+        )
+        refresh_token, refresh_exp = self.issue_token(
+            username,
+            role=role,
+            token_version=token_version,
+            token_use="refresh",
+            ttl_override=self.refresh_ttl_seconds,
+        )
+        return {
+            "access_token": access_token,
+            "expires_in": self.ttl_seconds,
+            "expires_at": access_exp,
+            "refresh_token": refresh_token,
+            "refresh_expires_in": self.refresh_ttl_seconds,
+            "refresh_expires_at": refresh_exp,
+        }
+
+    def verify_token(self, token: str, expected_use: str = "access") -> dict[str, Any]:
         if not token or not isinstance(token, str):
             raise TokenError("Missing bearer token.")
 
@@ -165,6 +212,10 @@ class TokenManager:
         except Exception as exc:
             raise TokenError("Invalid token payload.") from exc
 
+        token_use = payload.get("use", "access")
+        if expected_use and token_use != expected_use:
+            raise TokenError(f"Expected {expected_use} token.")
+
         now = int(time.time())
         exp = int(payload.get("exp", 0))
         if exp <= now:
@@ -181,12 +232,18 @@ class TokenManager:
         with self._lock:
             self._prune_expired_locked(now)
             self._revoked[jti] = exp
+        if self._revocation_store is not None:
+            self._revocation_store.revoke_jti(jti, exp)
 
     def is_revoked(self, jti: str) -> bool:
         now = int(time.time())
         with self._lock:
             self._prune_expired_locked(now)
-            return jti in self._revoked
+            if jti in self._revoked:
+                return True
+        if self._revocation_store is not None:
+            return bool(self._revocation_store.is_jti_revoked(jti))
+        return False
 
     def _prune_expired_locked(self, now: int) -> None:
         expired = [key for key, exp in self._revoked.items() if exp <= now]
