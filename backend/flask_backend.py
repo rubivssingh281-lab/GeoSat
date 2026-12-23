@@ -241,9 +241,21 @@ def _extract_bearer_token() -> str | None:
 
 def _authenticate_request() -> dict[str, Any]:
     token = _extract_bearer_token()
-    if not token:
-        raise TokenError("Authentication required.")
-    return TOKEN_MANAGER.verify_token(token)
+    if token:
+        claims = TOKEN_MANAGER.verify_token(token, expected_use="access")
+        user = USER_STORE.get_user(claims.get("sub", ""))
+        if user is None:
+            raise TokenError("Account is inactive or no longer exists.")
+        if int(claims.get("ver", 1)) != int(user.get("token_version", 1)):
+            raise TokenError("Token version has been invalidated.")
+        claims.setdefault("auth_method", "bearer")
+        return claims
+
+    api_key = request.headers.get("X-API-Key", "").strip()
+    if api_key:
+        return USER_STORE.verify_api_key(api_key)
+
+    raise TokenError("Authentication required.")
 
 
 def require_auth(roles: tuple[str, ...] | None = None):
@@ -381,8 +393,10 @@ def apply_security_and_cors_headers(response):
     elif not origin:
         response.headers["Access-Control-Allow-Origin"] = "*"
 
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Request-ID, Authorization"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = (
+        "Content-Type, X-Request-ID, Authorization, X-API-Key"
+    )
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
 
     started_at = getattr(request, "started_at", None)
     if started_at is not None and request.path.startswith("/api/"):
@@ -1551,6 +1565,13 @@ def auth_logout():
     except TokenError as exc:
         return problem_response(401, "Unauthorized", str(exc))
 
+    if claims.get("auth_method") == "api_key" or "jti" not in claims:
+        return problem_response(
+            400,
+            "Bad Request",
+            "Logout only applies to bearer tokens; revoke API keys via DELETE /api/auth/keys/<id>.",
+        )
+
     TOKEN_MANAGER.revoke_token(claims["jti"], int(claims["exp"]))
     SECURITY_AUDIT.record(
         "LOGOUT",
@@ -1568,11 +1589,147 @@ def auth_me():
     except TokenError as exc:
         return problem_response(401, "Unauthorized", str(exc))
 
-    return jsonify({
+    payload: dict[str, Any] = {
         "username": claims.get("sub"),
         "role": claims.get("role"),
+        "auth_method": claims.get("auth_method", "bearer"),
         "expires_at": claims.get("exp"),
-    })
+    }
+    if "key_prefix" in claims:
+        payload["key_prefix"] = claims["key_prefix"]
+    if "scopes" in claims:
+        payload["scopes"] = list(claims["scopes"])
+    return jsonify(payload)
+
+
+@app.route("/api/auth/password", methods=["POST"])
+@require_auth()
+def auth_change_password():
+    if g.current_user.get("auth_method") == "api_key":
+        return problem_response(
+            403,
+            "Forbidden",
+            "Password rotation requires bearer token authentication.",
+        )
+
+    payload = request.get_json(silent=True) or {}
+    current_password = str(payload.get("current_password", ""))
+    new_password = str(payload.get("new_password", ""))
+    username = str(g.current_user.get("sub", ""))
+    client_ip = SlidingWindowRateLimiter.get_client_ip()
+    req_id = getattr(request, "request_id", None)
+
+    try:
+        new_version = USER_STORE.change_password(username, current_password, new_password)
+    except TokenError as exc:
+        SECURITY_AUDIT.record(
+            "PASSWORD_CHANGE_FAILED",
+            username=username,
+            client_ip=client_ip,
+            request_id=req_id,
+            detail=str(exc),
+        )
+        return problem_response(401, "Unauthorized", str(exc))
+    except ValueError as exc:
+        return problem_response(400, "Bad Request", str(exc))
+
+    SECURITY_AUDIT.record(
+        "PASSWORD_CHANGED",
+        username=username,
+        client_ip=client_ip,
+        request_id=req_id,
+        detail=f"token_version={new_version}",
+    )
+    return jsonify({"status": "password_updated", "token_version": new_version})
+
+
+@app.route("/api/auth/keys", methods=["GET", "POST"])
+@require_auth()
+def auth_api_keys():
+    username = str(g.current_user.get("sub", ""))
+    if request.method == "GET":
+        keys = USER_STORE.list_api_keys(username)
+        return jsonify({"count": len(keys), "keys": keys})
+
+    payload = request.get_json(silent=True) or {}
+    label = str(payload.get("label", "default")).strip() or "default"
+    raw_scopes = payload.get("scopes", ["read", "retrieve"])
+    if not isinstance(raw_scopes, list) or not all(isinstance(s, str) and s.strip() for s in raw_scopes):
+        return problem_response(400, "Bad Request", "scopes must be a list of non-empty strings.")
+    scopes = tuple(s.strip() for s in raw_scopes)
+
+    try:
+        raw_key, key_meta = USER_STORE.create_api_key(username, label=label, scopes=scopes)
+    except ValueError as exc:
+        return problem_response(400, "Bad Request", str(exc))
+
+    SECURITY_AUDIT.record(
+        "API_KEY_CREATED",
+        username=username,
+        client_ip=SlidingWindowRateLimiter.get_client_ip(),
+        request_id=getattr(request, "request_id", None),
+        detail=f"prefix={key_meta['key_prefix']}",
+    )
+    return jsonify({"api_key": raw_key, "key": key_meta}), 201
+
+
+@app.route("/api/auth/keys/<int:key_id>", methods=["DELETE"])
+@require_auth()
+def auth_revoke_api_key(key_id: int):
+    username = str(g.current_user.get("sub", ""))
+    revoked = USER_STORE.revoke_api_key(username, key_id)
+    if not revoked:
+        return problem_response(404, "Not Found", "API key not found or already revoked.")
+
+    SECURITY_AUDIT.record(
+        "API_KEY_REVOKED",
+        username=username,
+        client_ip=SlidingWindowRateLimiter.get_client_ip(),
+        request_id=getattr(request, "request_id", None),
+        detail=f"key_id={key_id}",
+    )
+    return jsonify({"status": "revoked", "key_id": key_id})
+
+
+@app.route("/api/auth/users", methods=["GET"])
+@require_auth(roles=("admin",))
+def auth_list_users():
+    users = USER_STORE.list_users()
+    return jsonify({"count": len(users), "users": users})
+
+
+@app.route("/api/auth/users/<username>", methods=["PATCH"])
+@require_auth(roles=("admin",))
+def auth_update_user(username: str):
+    payload = request.get_json(silent=True) or {}
+    role = payload.get("role")
+    is_active = payload.get("is_active")
+
+    if role is None and is_active is None:
+        return problem_response(400, "Bad Request", "Provide at least one of 'role' or 'is_active'.")
+    if role is not None and not isinstance(role, str):
+        return problem_response(400, "Bad Request", "role must be a string.")
+    if is_active is not None and not isinstance(is_active, bool):
+        return problem_response(400, "Bad Request", "is_active must be a boolean.")
+    if username == g.current_user.get("sub") and is_active is False:
+        return problem_response(400, "Bad Request", "Cannot deactivate your own active admin account.")
+
+    try:
+        updated = USER_STORE.update_user(username, role=role, is_active=is_active)
+    except ValueError as exc:
+        return problem_response(400, "Bad Request", str(exc))
+
+    if updated is None:
+        return problem_response(404, "Not Found", f"User '{username}' not found.")
+
+    SECURITY_AUDIT.record(
+        "USER_UPDATED",
+        username=g.current_user.get("sub"),
+        client_ip=SlidingWindowRateLimiter.get_client_ip(),
+        request_id=getattr(request, "request_id", None),
+        detail=f"target={username};role={updated['role']};active={updated['is_active']}",
+    )
+    return jsonify({"user": updated})
 
 
 @app.route("/api/auth/audit", methods=["GET"])
@@ -1584,7 +1741,9 @@ def auth_audit():
     except ValueError as exc:
         return problem_response(400, "Bad Request", str(exc))
 
-    events = SECURITY_AUDIT.recent(limit=limit)
+    event_filter = request.args.get("event", "").strip() or None
+    username_filter = request.args.get("username", "").strip() or None
+    events = SECURITY_AUDIT.recent(limit=limit, event=event_filter, username=username_filter)
     return jsonify({"count": len(events), "events": events})
 
 
