@@ -172,7 +172,12 @@ def test_safe_torch_load_weights_only(monkeypatch):
 @pytest.fixture
 def isolated_auth(tmp_path, monkeypatch):
     store = UserStore(tmp_path / "test_auth.db")
-    tokens = TokenManager(secret="unit-test-secret-key-32bytes-minimum", ttl_seconds=600)
+    tokens = TokenManager(
+        secret="unit-test-secret-key-32bytes-minimum",
+        ttl_seconds=600,
+        refresh_ttl_seconds=3600,
+        revocation_store=store,
+    )
     monkeypatch.setattr(backend, "USER_STORE", store)
     monkeypatch.setattr(backend, "TOKEN_MANAGER", tokens)
     backend.LOGIN_TRACKER.reset()
@@ -305,3 +310,225 @@ def test_login_brute_force_lockout_and_rbac_protection(client, isolated_auth):
     )
     assert allowed.status_code == 200
     assert allowed.get_json()["count"] >= 1
+
+
+def test_persistent_revocation_and_token_use_isolation(tmp_path):
+    store = UserStore(tmp_path / "persistent_revocation.db")
+    tm1 = TokenManager(
+        secret="persistent-secret-key-32bytes-min",
+        ttl_seconds=300,
+        refresh_ttl_seconds=3600,
+        revocation_store=store,
+    )
+    pair = tm1.issue_token_pair("ops_user", role="analyst", token_version=1)
+
+    # Access tokens cannot be verified as refresh tokens and vice versa
+    with pytest.raises(TokenError, match="Expected access token"):
+        tm1.verify_token(pair["refresh_token"], expected_use="access")
+    with pytest.raises(TokenError, match="Expected refresh token"):
+        tm1.verify_token(pair["access_token"], expected_use="refresh")
+
+    claims = tm1.verify_token(pair["access_token"], expected_use="access")
+    tm1.revoke_token(claims["jti"], int(claims["exp"]))
+
+    # New TokenManager instance backed by the same SQLite store still rejects the revoked JTI
+    tm2 = TokenManager(
+        secret="persistent-secret-key-32bytes-min",
+        ttl_seconds=300,
+        refresh_ttl_seconds=3600,
+        revocation_store=store,
+    )
+    with pytest.raises(TokenError, match="revoked"):
+        tm2.verify_token(pair["access_token"], expected_use="access")
+
+
+def test_refresh_token_rotation_and_reuse_rejection(client, isolated_auth):
+    reg = client.post(
+        "/api/auth/register",
+        json={"username": "rotator_01", "password": "ValidPassword1"},
+    )
+    assert reg.status_code == 201
+    reg_data = reg.get_json()
+    refresh_1 = reg_data["refresh_token"]
+    assert refresh_1
+
+    # Access token cannot be used on /api/auth/refresh
+    wrong_use = client.post(
+        "/api/auth/refresh",
+        json={"refresh_token": reg_data["access_token"]},
+    )
+    assert wrong_use.status_code == 401
+
+    # Valid rotation issues a new pair and revokes the used refresh token
+    refreshed = client.post("/api/auth/refresh", json={"refresh_token": refresh_1})
+    assert refreshed.status_code == 200
+    ref_data = refreshed.get_json()
+    assert ref_data["access_token"]
+    assert ref_data["refresh_token"] != refresh_1
+
+    # Reusing the already-rotated refresh token must fail
+    reused = client.post("/api/auth/refresh", json={"refresh_token": refresh_1})
+    assert reused.status_code == 401
+
+    # Rotated access token authenticates cleanly
+    me = client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {ref_data['access_token']}"},
+    )
+    assert me.status_code == 200
+    assert me.get_json()["username"] == "rotator_01"
+
+
+def test_password_rotation_invalidates_prior_tokens(client, isolated_auth):
+    reg = client.post(
+        "/api/auth/register",
+        json={"username": "pw_user", "password": "InitialPass99"},
+    )
+    assert reg.status_code == 201
+    reg_data = reg.get_json()
+    old_access = reg_data["access_token"]
+    old_refresh = reg_data["refresh_token"]
+
+    bad_cur = client.post(
+        "/api/auth/password",
+        headers={"Authorization": f"Bearer {old_access}"},
+        json={"current_password": "WrongPassword1", "new_password": "RotatedPass99"},
+    )
+    assert bad_cur.status_code == 401
+
+    weak_new = client.post(
+        "/api/auth/password",
+        headers={"Authorization": f"Bearer {old_access}"},
+        json={"current_password": "InitialPass99", "new_password": "weak"},
+    )
+    assert weak_new.status_code == 400
+
+    ok = client.post(
+        "/api/auth/password",
+        headers={"Authorization": f"Bearer {old_access}"},
+        json={"current_password": "InitialPass99", "new_password": "RotatedPass99"},
+    )
+    assert ok.status_code == 200
+    assert ok.get_json()["token_version"] == 2
+
+    # Prior access and refresh tokens are invalidated via token_version bump
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {old_access}"}).status_code == 401
+    assert client.post("/api/auth/refresh", json={"refresh_token": old_refresh}).status_code == 401
+
+    # Logging in with the updated password issues valid tokens
+    login = client.post(
+        "/api/auth/login",
+        json={"username": "pw_user", "password": "RotatedPass99"},
+    )
+    assert login.status_code == 200
+    new_access = login.get_json()["access_token"]
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {new_access}"}).status_code == 200
+
+
+def test_api_key_lifecycle_and_authentication(client, isolated_auth):
+    reg = client.post(
+        "/api/auth/register",
+        json={"username": "svc_analyst", "password": "ServicePass99"},
+    )
+    assert reg.status_code == 201
+    bearer = reg.get_json()["access_token"]
+
+    created = client.post(
+        "/api/auth/keys",
+        headers={"Authorization": f"Bearer {bearer}"},
+        json={"label": "ci-ingest", "scopes": ["read", "retrieve"]},
+    )
+    assert created.status_code == 201
+    key_payload = created.get_json()
+    raw_key = key_payload["api_key"]
+    key_id = key_payload["key"]["id"]
+    assert raw_key.startswith("gsat_")
+
+    listing = client.get("/api/auth/keys", headers={"Authorization": f"Bearer {bearer}"})
+    assert listing.status_code == 200
+    keys = listing.get_json()["keys"]
+    assert len(keys) == 1
+    assert keys[0]["label"] == "ci-ingest"
+    assert "key_hash" not in keys[0]
+
+    # Authenticate with X-API-Key
+    me_key = client.get("/api/auth/me", headers={"X-API-Key": raw_key})
+    assert me_key.status_code == 200
+    me_data = me_key.get_json()
+    assert me_data["username"] == "svc_analyst"
+    assert me_data["auth_method"] == "api_key"
+    assert me_data["scopes"] == ["read", "retrieve"]
+
+    # Revoke key and confirm rejection
+    revoked = client.delete(
+        f"/api/auth/keys/{key_id}",
+        headers={"Authorization": f"Bearer {bearer}"},
+    )
+    assert revoked.status_code == 200
+    assert client.get("/api/auth/me", headers={"X-API-Key": raw_key}).status_code == 401
+
+
+def test_admin_user_rbac_and_audit_filtering(client, isolated_auth):
+    store, tokens = isolated_auth
+    store.register_user("rbac_admin", "AdminPass99!", role="admin")
+    analyst_reg = client.post(
+        "/api/auth/register",
+        json={"username": "field_user", "password": "FieldPass99!"},
+    )
+    analyst_token = analyst_reg.get_json()["access_token"]
+    admin_token, _ = tokens.issue_token("rbac_admin", role="admin")
+
+    # Non-admin denied access to user management
+    assert client.get("/api/auth/users", headers={"Authorization": f"Bearer {analyst_token}"}).status_code == 403
+    assert client.patch(
+        "/api/auth/users/field_user",
+        headers={"Authorization": f"Bearer {analyst_token}"},
+        json={"role": "admin"},
+    ).status_code == 403
+
+    # Admin lists users without exposing password hashes
+    users_res = client.get("/api/auth/users", headers={"Authorization": f"Bearer {admin_token}"})
+    assert users_res.status_code == 200
+    assert users_res.get_json()["count"] >= 2
+    assert all("password_hash" not in u for u in users_res.get_json()["users"])
+
+    # Admin cannot deactivate self
+    self_deact = client.patch(
+        "/api/auth/users/rbac_admin",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"is_active": False},
+    )
+    assert self_deact.status_code == 400
+
+    # Promoting field_user bumps token_version, invalidating older analyst token
+    promoted = client.patch(
+        "/api/auth/users/field_user",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"role": "admin"},
+    )
+    assert promoted.status_code == 200
+    assert promoted.get_json()["user"]["role"] == "admin"
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {analyst_token}"}).status_code == 401
+
+    # Deactivating account rejects login
+    deact = client.patch(
+        "/api/auth/users/field_user",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"is_active": False},
+    )
+    assert deact.status_code == 200
+    blocked_login = client.post(
+        "/api/auth/login",
+        json={"username": "field_user", "password": "FieldPass99!"},
+    )
+    assert blocked_login.status_code == 401
+
+    # Audit filter by event and username
+    audit = client.get(
+        "/api/auth/audit?event=USER_UPDATED&username=rbac_admin",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert audit.status_code == 200
+    audit_events = audit.get_json()["events"]
+    assert len(audit_events) >= 2
+    assert all(e["event"] == "USER_UPDATED" and e["username"] == "rbac_admin" for e in audit_events)
