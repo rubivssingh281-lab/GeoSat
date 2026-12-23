@@ -223,6 +223,17 @@ The API runs at `http://127.0.0.1:5000` by default.
 | `POST` | `/api/embeddings/encode` | Return 256-D L2-normalized embedding vector for a SAR or optical image |
 | `GET/POST`| `/api/cache/warmup` | Pre-load models and embeddings into memory cache |
 | `POST` | `/api/cache/invalidate` | Clear in-memory (and optional disk) embedding & LRU query caches (Auth required) |
+| `POST` | `/api/auth/register` | Create user account and issue access + refresh token pair |
+| `POST` | `/api/auth/login` | Authenticate user credentials with brute-force lockout and issue token pair |
+| `POST` | `/api/auth/refresh` | Single-use refresh token rotation (revokes old `jti`, verifies `token_version`) |
+| `POST` | `/api/auth/logout` | Revoke active bearer access token server-side (`jti` persistence) |
+| `GET` | `/api/auth/me` | Inspect authenticated identity via Bearer token or `X-API-Key` |
+| `POST` | `/api/auth/password` | Rotate account password and bump `token_version` to invalidate prior tokens |
+| `GET/POST`| `/api/auth/keys` | List or mint scoped service API keys (`gsat_*` via `X-API-Key`) |
+| `DELETE` | `/api/auth/keys/<id>` | Revoke an owned API key |
+| `GET` | `/api/auth/users` | Admin: list registered accounts without password hashes |
+| `PATCH` | `/api/auth/users/<username>` | Admin: update user role or active status (invalidates active tokens) |
+| `GET` | `/api/auth/audit` | Admin: query security audit log with `limit`, `event`, and `username` filters |
 
 ### Retrieval request
 
@@ -361,10 +372,11 @@ Every response includes hardened HTTP defense headers:
 - The frontend strictly sanitizes all search result image URLs, allowing only internal relative paths and explicit `http:`/`https:` web protocols, neutralizing `javascript:` or `data:` protocol injection.
 
 ### 8. Authentication, Session Management & RBAC (`auth.py`)
-- **Memory-Hard Password Hashing**: Passwords are hashed using `hashlib.scrypt` (`N=16384, r=8, p=1`) with unique 16-byte CSPRNG salts and constant-time `hmac.compare_digest` verification.
-- **Signed Bearer Tokens & Server-Side Revocation**: `POST /api/auth/register` and `POST /api/auth/login` issue HMAC-SHA256 signed tokens (`GEOSAT_AUTH_SECRET` or ephemeral CSPRNG secret). `POST /api/auth/logout` revokes tokens server-side (`jti` tracking).
+- **Memory-Hard Password Hashing & Password Rotation**: Passwords are hashed using `hashlib.scrypt` (`N=16384, r=8, p=1`) with unique 16-byte CSPRNG salts and constant-time `hmac.compare_digest` verification. `POST /api/auth/password` rotates credentials and increments `token_version`, immediately invalidating all previously issued tokens.
+- **Access/Refresh Token Rotation & Persistent Revocation**: `POST /api/auth/register` and `POST /api/auth/login` issue HMAC-SHA256 signed `access` and `refresh` token pairs (`token_use` isolation via `ver`/`use` claims, `GEOSAT_AUTH_SECRET` or ephemeral CSPRNG secret). `POST /api/auth/refresh` performs single-use refresh rotation, and `POST /api/auth/logout` persists `jti` revocations to SQLite (`revoked_tokens`) across server restarts.
+- **Scoped Service API Keys (`X-API-Key`)**: Authenticated users can mint, list, and revoke `gsat_*` API keys (`/api/auth/keys`, `/api/auth/keys/<int:key_id>`). Raw secrets are returned once and stored exclusively as SHA-256 hashes with scope metadata.
 - **Brute-Force Login Lockout**: `LoginAttemptTracker` locks `(username, ip)` for 5 minutes after 5 consecutive failed logins, returning HTTP `429` with `Retry-After`.
-- **RBAC & Protected Endpoints**: `POST /api/cache/invalidate` requires a valid Bearer token; `GET /api/auth/audit` requires `admin` role (`403 Forbidden` otherwise). All `/api/auth/*` responses include `Cache-Control: no-store`.
+- **RBAC, User Management & Filtered Audit Logs**: `POST /api/cache/invalidate` requires Bearer or `X-API-Key` authentication; `GET /api/auth/users`, `PATCH /api/auth/users/<username>`, and `GET /api/auth/audit` (with optional `event` and `username` query filters) enforce `admin` role permissions (`403 Forbidden` otherwise). All `/api/auth/*` responses include `Cache-Control: no-store`.
 - **Frontend Session UI**: Built-in Sign In / Create Account modal storing tokens in `sessionStorage` and sending `Authorization: Bearer <token>` on API calls.
 
 ---
