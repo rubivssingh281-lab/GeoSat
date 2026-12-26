@@ -63,6 +63,7 @@
                 <div class="query-tabs">
                     <button class="query-tab active" data-tab="image"><i class="ti ti-upload" aria-hidden="true"></i> Image upload</button>
                     <button class="query-tab" data-tab="archive"><i class="ti ti-database-search" aria-hidden="true"></i> <span id="archiveTabLabel">SAR archive</span></button>
+                    <button class="query-tab" data-tab="batch"><i class="ti ti-stack-2" aria-hidden="true"></i> Batch workbench</button>
                     <button class="query-tab" data-tab="text" title="Coming soon">Text query</button>
                 </div>
 
@@ -90,6 +91,27 @@
                     <div class="archive-grid" id="archiveGrid">
                         <div class="archive-loading">Loading archive samples...</div>
                     </div>
+                </div>
+
+                <!-- Batch workbench -->
+                <div class="archive-browser batch-panel" id="batchPanel" style="display:none;">
+                    <div class="archive-toolbar">
+                        <span class="archive-subtitle">
+                            <i class="ti ti-stack-2" aria-hidden="true"></i> Multi-select tiles for parallel retrieval
+                            <span class="batch-count-pill" id="batchSelectedCount">0 selected</span>
+                        </span>
+                        <div class="batch-toolbar-actions">
+                            <button type="button" class="btn-sm" id="batchSelectSampleBtn">Select 4</button>
+                            <button type="button" class="btn-sm" id="batchClearBtn">Clear</button>
+                            <button type="button" class="btn-sm" id="batchRefreshBtn"><i class="ti ti-refresh" aria-hidden="true"></i></button>
+                        </div>
+                    </div>
+                    <div class="archive-grid" id="batchTileGrid">
+                        <div class="archive-loading">Loading tiles...</div>
+                    </div>
+                    <button type="button" class="btn-search batch-run-btn" id="runBatchBtn" disabled>
+                        <i class="ti ti-player-play" aria-hidden="true"></i> Run batch retrieval (0 selected)
+                    </button>
                 </div>
 
                 <!-- Selected query preview -->
@@ -181,6 +203,9 @@
 
                 <!-- Card grid -->
                 <div id="card-grid" class="card-grid"></div>
+
+                <!-- Batch grouped results -->
+                <div id="batchResultsSection" class="batch-results-section" style="display:none;"></div>
 
                 <button class="btn-load-more" id="loadMoreBtn" style="display:none;">Load more results</button>
             </div>

@@ -5,8 +5,11 @@
 
     const API_BASE = window.GEOSAT_API_BASE || 'http://127.0.0.1:5000';
     const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+    const MAX_BATCH_SELECT = 16;
     let currentResults = [];           // array of result objects from API
     let visibleResults = [];           // filtered/sorted subset shown in grid & viewer
+    let batchResults = [];             // grouped batch retrieval items
+    let selectedBatchFiles = new Set();
     let selectedResultIndex = -1;      // index inside visibleResults
     let selectedResult = null;         // for viewer
     let compareSarActive = false;      // side-by-side SAR compare state
@@ -30,6 +33,14 @@
     const archiveBrowser = document.getElementById('archiveBrowser');
     const archiveGrid = document.getElementById('archiveGrid');
     const refreshArchiveBtn = document.getElementById('refreshArchiveBtn');
+    const batchPanel = document.getElementById('batchPanel');
+    const batchTileGrid = document.getElementById('batchTileGrid');
+    const batchSelectedCount = document.getElementById('batchSelectedCount');
+    const batchSelectSampleBtn = document.getElementById('batchSelectSampleBtn');
+    const batchClearBtn = document.getElementById('batchClearBtn');
+    const batchRefreshBtn = document.getElementById('batchRefreshBtn');
+    const runBatchBtn = document.getElementById('runBatchBtn');
+    const batchResultsSection = document.getElementById('batchResultsSection');
     const queryPreviewCard = document.getElementById('queryPreviewCard');
     const queryPreviewImg = document.getElementById('queryPreviewImg');
     const queryPreviewLabel = document.getElementById('queryPreviewLabel');
@@ -329,11 +340,154 @@
         if (selectedArchiveFile && selectedArchiveKind !== expectedKind) {
             clearFileSelection();
         }
+        selectedBatchFiles.clear();
+        updateBatchControls();
         syncDirectionUI();
         if (archiveBrowser && archiveBrowser.style.display !== 'none') {
             loadArchiveSamples();
         }
+        if (batchPanel && batchPanel.style.display !== 'none') {
+            loadBatchTiles();
+        }
     });
+
+    function updateBatchControls() {
+        const n = selectedBatchFiles.size;
+        if (batchSelectedCount) batchSelectedCount.textContent = `${n} selected`;
+        if (runBatchBtn) {
+            runBatchBtn.disabled = n === 0;
+            runBatchBtn.innerHTML = `<i class="ti ti-player-play" aria-hidden="true"></i> Run batch retrieval (${n} selected)`;
+        }
+    }
+
+    async function loadBatchTiles() {
+        if (!batchTileGrid) return;
+        const kind = getQueryKind();
+        const label = kind === 'optical' ? 'Optical' : 'SAR';
+        batchTileGrid.innerHTML = `<div class="archive-loading">Loading ${label} tiles...</div>`;
+        try {
+            const resp = await fetch(`${API_BASE}/api/images/${kind}?limit=24`);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const data = await resp.json();
+            const files = data.files || [];
+            if (!files.length) {
+                batchTileGrid.innerHTML = `<div class="archive-loading">No ${label} tiles available.</div>`;
+                return;
+            }
+            batchTileGrid.innerHTML = '';
+            files.forEach(fname => {
+                const card = document.createElement('button');
+                card.type = 'button';
+                card.className = 'archive-item';
+                card.dataset.filename = fname;
+                if (selectedBatchFiles.has(fname)) card.classList.add('selected');
+                const safeSrc = sanitizeImageUrl(`/api/image/${kind}/${fname}`) || 'images/placeholder.svg';
+                card.innerHTML = `
+                    <img src="${safeSrc}" alt="${escapeHtml(fname)}" loading="lazy" />
+                    <div class="archive-item-label" title="${escapeHtml(fname)}">${escapeHtml(fname)}</div>
+                `;
+                card.addEventListener('click', () => {
+                    if (selectedBatchFiles.has(fname)) {
+                        selectedBatchFiles.delete(fname);
+                        card.classList.remove('selected');
+                    } else {
+                        if (selectedBatchFiles.size >= MAX_BATCH_SELECT) {
+                            showToast(`Batch limit is ${MAX_BATCH_SELECT} images.`, 'info');
+                            return;
+                        }
+                        selectedBatchFiles.add(fname);
+                        card.classList.add('selected');
+                    }
+                    updateBatchControls();
+                });
+                batchTileGrid.appendChild(card);
+            });
+        } catch (err) {
+            batchTileGrid.innerHTML = `<div class="archive-loading">Failed to load tiles: ${escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    batchRefreshBtn?.addEventListener('click', loadBatchTiles);
+    batchClearBtn?.addEventListener('click', () => {
+        selectedBatchFiles.clear();
+        batchTileGrid?.querySelectorAll('.archive-item.selected').forEach(el => el.classList.remove('selected'));
+        updateBatchControls();
+    });
+    batchSelectSampleBtn?.addEventListener('click', () => {
+        const items = Array.from(batchTileGrid?.querySelectorAll('.archive-item') || []).slice(0, 4);
+        selectedBatchFiles.clear();
+        batchTileGrid?.querySelectorAll('.archive-item.selected').forEach(el => el.classList.remove('selected'));
+        items.forEach(el => {
+            const fname = el.dataset.filename;
+            if (fname) {
+                selectedBatchFiles.add(fname);
+                el.classList.add('selected');
+            }
+        });
+        updateBatchControls();
+    });
+
+    async function doBatchSearch() {
+        if (selectedBatchFiles.size === 0) {
+            showSearchError('Select at least one tile in Batch workbench.');
+            return;
+        }
+        const direction = getDirection();
+        const kVal = parseInt(topKSelect ? topKSelect.value : '6', 10);
+        const minScorePct = minScoreRange ? parseInt(minScoreRange.value, 10) : 0;
+        const ttaEnabled = Boolean(ttaCheckbox && ttaCheckbox.checked);
+
+        if (runBatchBtn) {
+            runBatchBtn.disabled = true;
+            runBatchBtn.innerHTML = '<i class="ti ti-loader" aria-hidden="true"></i> Running batch...';
+        }
+        searchStatus.style.display = 'block';
+        searchStatus.classList.remove('error');
+        statusLines.s1.textContent = `▶ Encoding ${selectedBatchFiles.size} batch queries...`;
+        statusLines.s2.textContent = '▶ Executing vectorized similarity search...';
+        statusLines.s3.textContent = '▶ Grouping top matches...';
+
+        try {
+            const payload = {
+                queries: Array.from(selectedBatchFiles),
+                k: kVal,
+                limit: 2000,
+                direction,
+                tta: ttaEnabled,
+            };
+            if (minScorePct > 0) payload.min_score = Number((minScorePct / 100).toFixed(2));
+
+            const resp = await fetch(`${API_BASE}/api/retrieve/batch`, {
+                method: 'POST',
+                headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify(payload),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+
+            lastQueryDirection = data.direction || direction;
+            batchResults = data.results || [];
+            currentResults = batchResults.flatMap(g => g.results || []);
+            queryLog.unshift({
+                t: new Date().toLocaleTimeString(),
+                q: `[Batch: ${batchResults.length} tiles]`,
+                r: currentResults.length,
+                ms: data.latency_ms || 0,
+            });
+            queryLog = queryLog.slice(0, 6);
+            renderLog();
+            renderBatchResults(data);
+            searchStatus.style.display = 'none';
+            navigateTo('results');
+            showToast(`Batch search completed (${batchResults.length} queries in ${data.latency_ms}ms).`, 'success');
+        } catch (err) {
+            showSearchError(err.message);
+        } finally {
+            updateBatchControls();
+        }
+    }
+
+    runBatchBtn?.addEventListener('click', doBatchSearch);
 
     refreshArchiveBtn?.addEventListener('click', loadArchiveSamples);
     minScoreRange?.addEventListener('input', () => {
@@ -569,7 +723,67 @@
         setTimeout(animateScores, 50);
     }
 
+    function renderBatchResults(data) {
+        if (!batchResultsSection || !cardGrid) return;
+        const groups = data.results || [];
+        const direction = data.direction || lastQueryDirection;
+        const qKind = getQueryKind(direction);
+        resultsQueryLabel.textContent = `Batch · ${groups.length} tile${groups.length !== 1 ? 's' : ''}`;
+        const totalMatches = groups.reduce((acc, g) => acc + (g.results?.length || 0), 0);
+        resultsTitle.textContent = `${totalMatches} batch matches across ${groups.length} queries`;
+        const timeStr = data.latency_ms ? `${(data.latency_ms / 1000).toFixed(2)} s` : '—';
+        resultsMeta.textContent = `Retrieved in ${timeStr} · ${formatDirectionLabel(direction)}${data.tta ? ' · TTA on' : ''}`;
+
+        cardGrid.style.display = 'none';
+        batchResultsSection.style.display = 'flex';
+        batchResultsSection.innerHTML = '';
+
+        groups.forEach((group, gIdx) => {
+            const groupCard = document.createElement('div');
+            groupCard.className = 'batch-group-card';
+            const qImgUrl = sanitizeImageUrl(`/api/image/${qKind}/${group.query}`) || 'images/placeholder.svg';
+            const matches = group.results || [];
+            groupCard.innerHTML = `
+                <div class="batch-group-header">
+                    <div class="batch-group-query">
+                        <img src="${qImgUrl}" alt="${escapeHtml(group.query)}" />
+                        <div>
+                            <div class="batch-group-title">${escapeHtml(group.query)}</div>
+                            <div class="stat-hint">${matches.length} match${matches.length !== 1 ? 'es' : ''}</div>
+                        </div>
+                    </div>
+                </div>
+                <div class="batch-mini-grid"></div>
+            `;
+            const miniGrid = groupCard.querySelector('.batch-mini-grid');
+            matches.forEach((res, mIdx) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'batch-mini-card';
+                const safeUrl = sanitizeImageUrl(res.image_url) || 'images/placeholder.svg';
+                const pct = res.match_percent || 0;
+                btn.innerHTML = `
+                    <img src="${safeUrl}" alt="${escapeHtml(res.filename)}" loading="lazy" />
+                    <div class="batch-mini-body">
+                        <div class="batch-mini-name" title="${escapeHtml(res.filename)}">#${res.rank || mIdx + 1} ${escapeHtml(res.filename)}</div>
+                        <div class="batch-mini-score" style="color:${scoreColor(pct)}">${pct}% · ${Number(res.score || 0).toFixed(3)}</div>
+                    </div>
+                `;
+                btn.addEventListener('click', () => {
+                    currentQueryPreviewUrl = `${API_BASE}/api/image/${qKind}/${encodeURIComponent(group.query)}`;
+                    currentQueryPreviewName = group.query;
+                    visibleResults = matches;
+                    viewResult(mIdx);
+                });
+                miniGrid.appendChild(btn);
+            });
+            batchResultsSection.appendChild(groupCard);
+        });
+    }
+
     function renderResults(data) {
+        if (batchResultsSection) batchResultsSection.style.display = 'none';
+        if (cardGrid) cardGrid.style.display = '';
         const query = data.query || 'uploaded image';
         const count = data.count || 0;
         const direction = data.direction || lastQueryDirection;
@@ -901,10 +1115,20 @@
             if (mode === 'archive') {
                 uploadArea.style.display = 'none';
                 archiveBrowser.style.display = 'block';
+                if (batchPanel) batchPanel.style.display = 'none';
+                if (searchBtn) searchBtn.style.display = '';
                 loadArchiveSamples();
+            } else if (mode === 'batch') {
+                uploadArea.style.display = 'none';
+                archiveBrowser.style.display = 'none';
+                if (batchPanel) batchPanel.style.display = 'block';
+                if (searchBtn) searchBtn.style.display = 'none';
+                loadBatchTiles();
             } else {
                 uploadArea.style.display = 'block';
                 archiveBrowser.style.display = 'none';
+                if (batchPanel) batchPanel.style.display = 'none';
+                if (searchBtn) searchBtn.style.display = '';
             }
         });
     });
