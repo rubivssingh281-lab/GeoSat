@@ -56,24 +56,24 @@
                 <div class="page-header">
                     <div class="page-label">Query interface</div>
                     <h2 class="page-title">Search the archive</h2>
-                    <p class="page-desc">Upload a SAR image to find matching optical scenes.</p>
+                    <p class="page-desc" id="searchPageDesc">Upload a SAR or Optical image to run bidirectional cross-modal retrieval.</p>
                 </div>
 
                 <!-- Query tabs -->
                 <div class="query-tabs">
                     <button class="query-tab active" data-tab="image"><i class="ti ti-upload" aria-hidden="true"></i> Image upload</button>
-                    <button class="query-tab" data-tab="archive"><i class="ti ti-database-search" aria-hidden="true"></i> SAR archive</button>
+                    <button class="query-tab" data-tab="archive"><i class="ti ti-database-search" aria-hidden="true"></i> <span id="archiveTabLabel">SAR archive</span></button>
                     <button class="query-tab" data-tab="text" title="Coming soon">Text query</button>
                 </div>
 
                 <!-- Text query (disabled placeholder) -->
-                <textarea id="q-text" class="query-textarea" placeholder="Describe what you're looking for — text search is not yet supported; please use Image upload or SAR archive." disabled style="background:var(--color-background-tertiary);color:var(--color-text-tertiary);display:none;"></textarea>
+                <textarea id="q-text" class="query-textarea" placeholder="Describe what you're looking for — text search is not yet supported; please use Image upload or Archive browser." disabled style="background:var(--color-background-tertiary);color:var(--color-text-tertiary);display:none;"></textarea>
 
                 <!-- Image upload area -->
                 <div class="upload-area" id="uploadArea">
                     <i class="ti ti-upload" aria-hidden="true"></i>
                     <p>Drop a query image, or <span class="upload-link" id="browseLink">browse files</span></p>
-                    <p class="upload-hint">Enables image‑to‑image similarity search (SAR only)</p>
+                    <p class="upload-hint" id="uploadHint">Enables SAR → Optical cross-modal similarity search</p>
                     <div id="fileInfo" style="display:none; margin-top:8px;">
                         <span class="file-name" id="fileName"></span>
                         <button class="file-clear" id="clearFileBtn" title="Clear selection">&times;</button>
@@ -84,19 +84,19 @@
                 <!-- Archive sample selector -->
                 <div class="archive-browser" id="archiveBrowser" style="display:none;">
                     <div class="archive-toolbar">
-                        <span class="archive-subtitle"><i class="ti ti-radar-2" aria-hidden="true"></i> Click any SAR tile from the backend dataset</span>
+                        <span class="archive-subtitle" id="archiveSubtitle"><i class="ti ti-radar-2" aria-hidden="true"></i> Click any SAR tile from the backend dataset</span>
                         <button type="button" class="btn-sm" id="refreshArchiveBtn"><i class="ti ti-refresh" aria-hidden="true"></i> Refresh</button>
                     </div>
                     <div class="archive-grid" id="archiveGrid">
-                        <div class="archive-loading">Loading SAR samples...</div>
+                        <div class="archive-loading">Loading archive samples...</div>
                     </div>
                 </div>
 
-                <!-- Selected SAR query preview -->
+                <!-- Selected query preview -->
                 <div class="query-preview-card" id="queryPreviewCard" style="display:none;">
-                    <img id="queryPreviewImg" src="images/placeholder.svg" alt="Selected SAR query preview" />
+                    <img id="queryPreviewImg" src="images/placeholder.svg" alt="Selected query preview" />
                     <div class="query-preview-meta">
-                        <span class="query-preview-badge">ACTIVE SAR QUERY</span>
+                        <span class="query-preview-badge" id="queryPreviewBadge">ACTIVE SAR QUERY</span>
                         <div class="query-preview-name" id="queryPreviewLabel">—</div>
                         <button type="button" class="btn-sm" id="clearQueryPreviewBtn">Clear query</button>
                     </div>
@@ -110,6 +110,13 @@
                         <i class="ti ti-chevron-down" aria-hidden="true"></i>
                     </summary>
                     <div class="filters-panel">
+                        <div class="filter-group">
+                            <div class="filter-label">Direction</div>
+                            <select id="directionSelect" class="filter-select">
+                                <option value="sar_to_optical" selected>SAR → Optical</option>
+                                <option value="optical_to_sar">Optical → SAR</option>
+                            </select>
+                        </div>
                         <div class="filter-group">
                             <div class="filter-label">Top-K matches</div>
                             <select id="topKSelect" class="filter-select">
@@ -126,8 +133,11 @@
                         <div class="filter-group">
                             <div class="filter-label">Accuracy boost</div>
                             <div class="filter-options">
-                                <label title="Average predictions across original and flipped SAR views">
+                                <label title="Average predictions across original and flipped query views">
                                     <input type="checkbox" id="ttaCheckbox" /> Enable flip TTA
+                                </label>
+                                <label title="Re-rank candidates using top-3 neighbor query expansion">
+                                    <input type="checkbox" id="rerankCheckbox" /> Query-expansion rerank
                                 </label>
                             </div>
                         </div>
@@ -185,7 +195,7 @@
                         <button type="button" class="btn-sm" id="prevResultBtn"><i class="ti ti-chevron-left" aria-hidden="true"></i> Prev</button>
                         <span class="viewer-index-pill" id="viewerIndexPill">—</span>
                         <button type="button" class="btn-sm" id="nextResultBtn">Next <i class="ti ti-chevron-right" aria-hidden="true"></i></button>
-                        <button type="button" class="btn-sm" id="compareToggleBtn"><i class="ti ti-columns" aria-hidden="true"></i> Compare SAR</button>
+                        <button type="button" class="btn-sm" id="compareToggleBtn"><i class="ti ti-columns" aria-hidden="true"></i> Compare query</button>
                     </div>
                 </div>
 
@@ -193,9 +203,9 @@
                     <div class="viewer-image-area">
                         <div class="viewer-stage" id="viewerStage">
                             <div id="vw-compare-pane" class="viewer-thumb viewer-compare-sar" style="display:none;">
-                                <div class="viewer-badge sensor">Query SAR</div>
+                                <div class="viewer-badge sensor" id="vw-compare-badge">Query SAR</div>
                                 <div class="viewer-badge date" id="vw-sar-label">—</div>
-                                <img id="vw-sar-image" src="images/placeholder.svg" style="width:100%;height:100%;object-fit:cover;" alt="Query SAR image" />
+                                <img id="vw-sar-image" src="images/placeholder.svg" style="width:100%;height:100%;object-fit:cover;" alt="Query image" />
                             </div>
                             <div id="vw-thumb" class="viewer-thumb">
                                 <div class="viewer-badge sensor" id="vw-sensor-badge">—</div>

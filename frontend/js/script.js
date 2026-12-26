@@ -11,9 +11,11 @@
     let selectedResult = null;         // for viewer
     let compareSarActive = false;      // side-by-side SAR compare state
     let selectedFile = null;           // File object for upload
-    let selectedArchiveFile = null;    // Archive SAR filename
-    let currentQueryPreviewUrl = '';   // Data/Object/API URL for active SAR query
-    let currentQueryPreviewName = '';  // Name of active SAR query
+    let selectedArchiveFile = null;    // Archive filename
+    let selectedArchiveKind = 'sar';   // Modality of selectedArchiveFile
+    let lastQueryDirection = 'sar_to_optical';
+    let currentQueryPreviewUrl = '';   // Data/Object/API URL for active query
+    let currentQueryPreviewName = '';  // Name of active query
     let queryLog = [];
 
     // ============================================================
@@ -32,10 +34,16 @@
     const queryPreviewImg = document.getElementById('queryPreviewImg');
     const queryPreviewLabel = document.getElementById('queryPreviewLabel');
     const clearQueryPreviewBtn = document.getElementById('clearQueryPreviewBtn');
+    const queryPreviewBadge = document.getElementById('queryPreviewBadge');
+    const uploadHint = document.getElementById('uploadHint');
+    const archiveTabLabel = document.getElementById('archiveTabLabel');
+    const archiveSubtitle = document.getElementById('archiveSubtitle');
+    const directionSelect = document.getElementById('directionSelect');
     const topKSelect = document.getElementById('topKSelect');
     const minScoreRange = document.getElementById('minScoreRange');
     const minScoreVal = document.getElementById('minScoreVal');
     const ttaCheckbox = document.getElementById('ttaCheckbox');
+    const rerankCheckbox = document.getElementById('rerankCheckbox');
     const resetParamsBtn = document.getElementById('resetParamsBtn');
     const searchBtn = document.getElementById('searchBtn');
     const searchStatus = document.getElementById('search-status');
@@ -59,6 +67,7 @@
     const vwThumb = document.getElementById('vw-thumb');
     const viewerStage = document.getElementById('viewerStage');
     const vwComparePane = document.getElementById('vw-compare-pane');
+    const vwCompareBadge = document.getElementById('vw-compare-badge');
     const vwSarImage = document.getElementById('vw-sar-image');
     const vwSarLabel = document.getElementById('vw-sar-label');
     const compareToggleBtn = document.getElementById('compareToggleBtn');
@@ -189,22 +198,61 @@
         updateQueryPreview();
     }
 
+    function getDirection() {
+        return directionSelect?.value === 'optical_to_sar' ? 'optical_to_sar' : 'sar_to_optical';
+    }
+
+    function getQueryKind(direction = getDirection()) {
+        return direction === 'optical_to_sar' ? 'optical' : 'sar';
+    }
+
+    function getTargetKind(direction = getDirection()) {
+        return direction === 'optical_to_sar' ? 'sar' : 'optical';
+    }
+
+    function formatDirectionLabel(direction) {
+        return direction === 'optical_to_sar' ? 'Optical → SAR' : 'SAR → Optical';
+    }
+
+    function syncDirectionUI() {
+        const direction = getDirection();
+        const isOptToSar = direction === 'optical_to_sar';
+        const qModality = isOptToSar ? 'OPTICAL' : 'SAR';
+        const tModality = isOptToSar ? 'SAR' : 'Optical';
+
+        if (uploadHint) {
+            uploadHint.textContent = `Enables ${formatDirectionLabel(direction)} cross-modal similarity search`;
+        }
+        if (archiveTabLabel) {
+            archiveTabLabel.textContent = `${isOptToSar ? 'Optical' : 'SAR'} archive`;
+        }
+        if (archiveSubtitle) {
+            archiveSubtitle.innerHTML = `<i class="ti ti-radar-2" aria-hidden="true"></i> Click any ${isOptToSar ? 'Optical' : 'SAR'} tile to match ${tModality}`;
+        }
+        if (queryPreviewBadge) {
+            queryPreviewBadge.textContent = `ACTIVE ${qModality} QUERY`;
+        }
+    }
+
     function selectArchiveSample(filename, itemEl) {
         if (currentQueryPreviewUrl.startsWith('blob:')) {
             URL.revokeObjectURL(currentQueryPreviewUrl);
         }
+        const kind = getQueryKind();
         selectedFile = null;
         fileInput.value = '';
         fileInfo.style.display = 'none';
         fileName.textContent = '';
 
         selectedArchiveFile = filename;
+        selectedArchiveKind = kind;
         document.querySelectorAll('.archive-item.selected').forEach(el => el.classList.remove('selected'));
         itemEl?.classList.add('selected');
 
-        currentQueryPreviewUrl = `${API_BASE}/api/image/sar/${encodeURIComponent(filename)}`;
+        currentQueryPreviewUrl = `${API_BASE}/api/image/${kind}/${encodeURIComponent(filename)}`;
         currentQueryPreviewName = filename;
         searchStatus.style.display = 'none';
+        syncDirectionUI();
         updateQueryPreview();
     }
 
@@ -245,14 +293,16 @@
 
     async function loadArchiveSamples() {
         if (!archiveGrid) return;
-        archiveGrid.innerHTML = '<div class="archive-loading">Loading SAR samples...</div>';
+        const kind = getQueryKind();
+        const label = kind === 'optical' ? 'Optical' : 'SAR';
+        archiveGrid.innerHTML = `<div class="archive-loading">Loading ${label} samples...</div>`;
         try {
-            const resp = await fetch(`${API_BASE}/api/images/sar?limit=24`);
+            const resp = await fetch(`${API_BASE}/api/images/${kind}?limit=24`);
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const data = await resp.json();
             const files = data.files || [];
             if (!files.length) {
-                archiveGrid.innerHTML = '<div class="archive-loading">No SAR images found in backend archive.</div>';
+                archiveGrid.innerHTML = `<div class="archive-loading">No ${label} images found in backend archive.</div>`;
                 return;
             }
             archiveGrid.innerHTML = '';
@@ -260,8 +310,8 @@
                 const card = document.createElement('button');
                 card.type = 'button';
                 card.className = 'archive-item';
-                if (selectedArchiveFile === fname) card.classList.add('selected');
-                const safeSrc = sanitizeImageUrl(`/api/image/sar/${fname}`) || 'images/placeholder.svg';
+                if (selectedArchiveFile === fname && selectedArchiveKind === kind) card.classList.add('selected');
+                const safeSrc = sanitizeImageUrl(`/api/image/${kind}/${fname}`) || 'images/placeholder.svg';
                 card.innerHTML = `
                     <img src="${safeSrc}" alt="${escapeHtml(fname)}" loading="lazy" />
                     <div class="archive-item-label" title="${escapeHtml(fname)}">${escapeHtml(fname)}</div>
@@ -270,9 +320,20 @@
                 archiveGrid.appendChild(card);
             });
         } catch (err) {
-            archiveGrid.innerHTML = `<div class="archive-loading">Failed to load SAR archive: ${escapeHtml(err.message)}</div>`;
+            archiveGrid.innerHTML = `<div class="archive-loading">Failed to load ${label} archive: ${escapeHtml(err.message)}</div>`;
         }
     }
+
+    directionSelect?.addEventListener('change', () => {
+        const expectedKind = getQueryKind();
+        if (selectedArchiveFile && selectedArchiveKind !== expectedKind) {
+            clearFileSelection();
+        }
+        syncDirectionUI();
+        if (archiveBrowser && archiveBrowser.style.display !== 'none') {
+            loadArchiveSamples();
+        }
+    });
 
     refreshArchiveBtn?.addEventListener('click', loadArchiveSamples);
     minScoreRange?.addEventListener('input', () => {
@@ -320,9 +381,11 @@
 
     async function doSearch() {
         if (!selectedFile && !selectedArchiveFile) {
-            showSearchError('Please upload a SAR image or pick a tile from the SAR archive.');
+            showSearchError('Please upload an image or pick a tile from the archive browser.');
             return;
         }
+
+        const direction = getDirection();
 
         // Show status
         searchStatus.style.display = 'block';
@@ -341,6 +404,7 @@
             const kVal = topKSelect ? topKSelect.value : '6';
             const minScorePct = minScoreRange ? parseInt(minScoreRange.value, 10) : 0;
             const ttaEnabled = Boolean(ttaCheckbox && ttaCheckbox.checked);
+            const rerankEnabled = Boolean(rerankCheckbox && rerankCheckbox.checked);
 
             const controller = new AbortController();
             const timeout = setTimeout(() => controller.abort(), 120000);
@@ -353,6 +417,8 @@
                 formData.append('limit', '2000');
                 formData.append('refresh_cache', 'false');
                 formData.append('tta', String(ttaEnabled));
+                formData.append('rerank', String(rerankEnabled));
+                formData.append('direction', direction);
                 if (minScorePct > 0) {
                     formData.append('min_score', (minScorePct / 100).toFixed(2));
                 }
@@ -369,6 +435,8 @@
                     limit: 2000,
                     refresh_cache: false,
                     tta: ttaEnabled,
+                    rerank: rerankEnabled,
+                    direction,
                 };
                 if (minScorePct > 0) {
                     payload.min_score = Number((minScorePct / 100).toFixed(2));
@@ -390,7 +458,8 @@
             }
 
             const data = await response.json();
-            // data = { query, count, results: [ { rank, filename, score, match_percent, image_url }, ... ] }
+            lastQueryDirection = data.direction || direction;
+            // data = { query, direction, count, results: [ { rank, filename, score, match_percent, image_url }, ... ] }
             currentResults = data.results || [];
             queryLog.unshift({
                 t: new Date().toLocaleTimeString(),
@@ -464,7 +533,7 @@
             const filename = escapeHtml(res.filename || 'unknown');
             const safeUrl = sanitizeImageUrl(res.image_url);
             const imageUrl = safeUrl || 'images/placeholder.svg';
-            const sensor = 'Optical';
+            const sensor = lastQueryDirection === 'optical_to_sar' ? 'SAR' : 'Optical';
             const date = filename.match(/\d{4}-\d{2}-\d{2}/) ? filename.match(/\d{4}-\d{2}-\d{2}/)[0] : '2024-01-01';
             const cloud = '—';
             const resStr = '10m';
@@ -503,12 +572,16 @@
     function renderResults(data) {
         const query = data.query || 'uploaded image';
         const count = data.count || 0;
-        const ttaTag = data.tta ? ' · TTA on' : '';
+        const direction = data.direction || lastQueryDirection;
+        const tags = [formatDirectionLabel(direction)];
+        if (data.tta) tags.push('TTA on');
+        if (data.rerank) tags.push('Rerank on');
+        if (data.cache_hit) tags.push('LRU cache hit');
         resultsQueryLabel.textContent = `Query · "${query}"`;
         resultsTitle.textContent = `${count} result${count !== 1 ? 's' : ''} found`;
 
         const timeStr = data.latency_ms ? `${(data.latency_ms / 1000).toFixed(2)} s` : '—';
-        resultsMeta.textContent = `Retrieved in ${timeStr}${ttaTag}`;
+        resultsMeta.textContent = `Retrieved in ${timeStr} · ${tags.join(' · ')}`;
         if (resultsFilterInput) resultsFilterInput.value = '';
         drawResultCards();
     }
@@ -550,9 +623,12 @@
         vwComparePane.style.display = canCompare ? 'flex' : 'none';
         viewerStage.classList.toggle('compare-active', canCompare);
         compareToggleBtn?.classList.toggle('active-toggle', compareSarActive);
+        if (vwCompareBadge) {
+            vwCompareBadge.textContent = lastQueryDirection === 'optical_to_sar' ? 'Query Optical' : 'Query SAR';
+        }
         if (canCompare && vwSarImage) {
             vwSarImage.src = currentQueryPreviewUrl;
-            if (vwSarLabel) vwSarLabel.textContent = currentQueryPreviewName || 'SAR';
+            if (vwSarLabel) vwSarLabel.textContent = currentQueryPreviewName || 'Query';
         }
     }
 
@@ -589,7 +665,7 @@
         updateCompareView();
 
         // Set metadata
-        const sensor = 'Optical';
+        const sensor = lastQueryDirection === 'optical_to_sar' ? 'SAR' : 'Optical';
         const date = filename.match(/\d{4}-\d{2}-\d{2}/) ? filename.match(/\d{4}-\d{2}-\d{2}/)[0] : '—';
         const coords = '—';
         const cloud = '—';
@@ -626,8 +702,13 @@
 
         if (findSimilarBtn) {
             findSimilarBtn.onclick = () => {
+                const reverseDirection = lastQueryDirection === 'optical_to_sar' ? 'sar_to_optical' : 'optical_to_sar';
+                const targetKind = getTargetKind(lastQueryDirection);
+                if (directionSelect) directionSelect.value = reverseDirection;
+                syncDirectionUI();
                 selectedArchiveFile = filename;
-                currentQueryPreviewUrl = `${API_BASE}/api/image/sar/${encodeURIComponent(filename)}`;
+                selectedArchiveKind = targetKind;
+                currentQueryPreviewUrl = `${API_BASE}/api/image/${targetKind}/${encodeURIComponent(filename)}`;
                 currentQueryPreviewName = filename;
                 selectedFile = null;
                 updateQueryPreview();
@@ -820,9 +901,7 @@
             if (mode === 'archive') {
                 uploadArea.style.display = 'none';
                 archiveBrowser.style.display = 'block';
-                if (!archiveGrid.querySelector('.archive-item')) {
-                    loadArchiveSamples();
-                }
+                loadArchiveSamples();
             } else {
                 uploadArea.style.display = 'block';
                 archiveBrowser.style.display = 'none';
@@ -834,10 +913,16 @@
                             // Reset Retrieval Parameters
 
     resetParamsBtn?.addEventListener('click', function() {
+        if (directionSelect) directionSelect.value = 'sar_to_optical';
         if (topKSelect) topKSelect.value = '6';
         if (minScoreRange) minScoreRange.value = '0';
         if (minScoreVal) minScoreVal.textContent = '0%';
         if (ttaCheckbox) ttaCheckbox.checked = false;
+        if (rerankCheckbox) rerankCheckbox.checked = false;
+        syncDirectionUI();
+        if (archiveBrowser && archiveBrowser.style.display !== 'none') {
+            loadArchiveSamples();
+        }
     });
 
     // ============================================================
@@ -1038,6 +1123,7 @@
                                  // INIT
 
     applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || 'light');
+    syncDirectionUI();
     renderLog();
     // Set initial results page to empty
     cardGrid.innerHTML = `<div class="result-card" style="grid-column:1/-1;padding:30px;text-align:center;color:var(--color-text-tertiary);">Submit a search to see results.</div>`;
