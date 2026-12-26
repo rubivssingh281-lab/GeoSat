@@ -303,11 +303,11 @@ run.bat
 
 Open `http://127.0.0.1:8080` to use the GeoSat interface, which provides:
 
-- **Search** — drag-and-drop SAR upload and live **SAR Archive Browser** with query preview, Top-K selector (`3–24`), minimum similarity threshold slider, and horizontal-flip **TTA** toggle
-- **Results** — sortable & filterable optical match grid/list view with cosine similarity scores
-- **Image Viewer** — side-by-side **SAR vs. Optical** comparison toggle, Prev/Next navigation (with `ArrowLeft`/`ArrowRight` shortcuts), cosine score metadata, and image download
+- **Bidirectional Search & Batch Workbench** — drag-and-drop image upload, dynamic **SAR / Optical Archive Browser**, **Batch Workbench** (`/api/retrieve/batch` multi-tile parallel queries), direction selector (`SAR → Optical` / `Optical → SAR`), Top-K selector (`3–24`), minimum similarity threshold slider, horizontal-flip **TTA**, and **query-expansion rerank**
+- **Results & Export** — sortable & filterable match grid/list view, grouped batch results view, and formula-safe **CSV / JSON export**
+- **Image Viewer & 256-D Embedding Inspector** — side-by-side **Query vs. Match** comparison toggle, Prev/Next navigation (`ArrowLeft`/`ArrowRight`), reverse-modality `"Query with match"`, live `/api/embeddings/encode` 32-bucket vector sparkline & top activation dimensions, and image download
 - **Dashboard** — live P50/P95/P99 latency percentiles, model parameter telemetry (`/api/models/info`), evaluation benchmarks, and interactive Warmup / Clear Cache controls
-- **Theme & Session UX** — persistent dark/light mode toggle, non-blocking toast notifications, and Sign In / Create Account session modal
+- **Security & Access Console** — persistent dark/light mode toggle, non-blocking toast notifications, Sign In / Create Account modal with automatic `/api/auth/refresh` rotation, password rotation, `X-API-Key` manager, and admin RBAC user & filtered audit console
 
 ---
 

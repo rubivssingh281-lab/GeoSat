@@ -42,6 +42,8 @@ def test_frontend_api_routes_exist_in_backend():
     # Verify exact static endpoints used by the frontend
     expected_static_routes = {
         "/api/retrieve",
+        "/api/retrieve/batch",
+        "/api/embeddings/encode",
         "/api/status",
         "/api/metrics",
         "/api/models/info",
@@ -49,8 +51,13 @@ def test_frontend_api_routes_exist_in_backend():
         "/api/cache/invalidate",
         "/api/auth/login",
         "/api/auth/register",
+        "/api/auth/refresh",
         "/api/auth/logout",
         "/api/auth/me",
+        "/api/auth/password",
+        "/api/auth/keys",
+        "/api/auth/users",
+        "/api/auth/audit",
     }
     for route in expected_static_routes:
         assert route in js, f"Expected frontend to reference route {route}"
@@ -58,9 +65,26 @@ def test_frontend_api_routes_exist_in_backend():
 
     assert "/api/images/<kind>" in backend_paths
     assert "/api/image/<kind>/<filename>" in backend_paths
+    assert "/api/auth/keys/<int:key_id>" in backend_paths
+    assert "/api/auth/users/<username>" in backend_paths
 
 
 def test_no_undefined_download_image_url_regression():
     js = SCRIPT_JS.read_text(encoding="utf-8")
+    html = INDEX_HTML.read_text(encoding="utf-8")
     assert "if (imageUrl) window.open" not in js
+    assert "sanitizeCsvCell" in js
+    assert "tryRefreshSession" in js
     assert 'data-theme="dark"' in STYLES_CSS.read_text(encoding="utf-8")
+    for required_id in (
+        "directionSelect",
+        "rerankCheckbox",
+        "runBatchBtn",
+        "exportCsvBtn",
+        "exportJsonBtn",
+        "inspectEmbeddingBtn",
+        "accountModal",
+        "apiKeyForm",
+        "adminAuditList",
+    ):
+        assert f'id="{required_id}"' in html
