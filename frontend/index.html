@@ -120,9 +120,13 @@
                     <div class="query-preview-meta">
                         <span class="query-preview-badge" id="queryPreviewBadge">ACTIVE SAR QUERY</span>
                         <div class="query-preview-name" id="queryPreviewLabel">—</div>
-                        <button type="button" class="btn-sm" id="clearQueryPreviewBtn">Clear query</button>
+                        <div class="query-preview-actions">
+                            <button type="button" class="btn-sm" id="inspectQueryEmbeddingBtn"><i class="ti ti-vector-triangle" aria-hidden="true"></i> Inspect embedding</button>
+                            <button type="button" class="btn-sm" id="clearQueryPreviewBtn">Clear query</button>
+                        </div>
                     </div>
                 </div>
+                <div class="meta-card embedding-card" id="queryEmbeddingBox" style="display:none;"></div>
 
                 <!-- Retrieval parameters -->
                 <details class="filters-details" open>
@@ -198,6 +202,8 @@
                             <option value="name-asc">Name: A → Z</option>
                         </select>
                         <button type="button" class="btn-sm" id="toggleLayoutBtn" title="Toggle grid/list view"><i class="ti ti-layout-grid" aria-hidden="true"></i></button>
+                        <button type="button" class="btn-sm" id="exportCsvBtn" title="Export results as CSV"><i class="ti ti-file-spreadsheet" aria-hidden="true"></i> CSV</button>
+                        <button type="button" class="btn-sm" id="exportJsonBtn" title="Export results as JSON"><i class="ti ti-braces" aria-hidden="true"></i> JSON</button>
                     </div>
                 </div>
 
@@ -243,6 +249,7 @@
                         <div class="viewer-actions">
                             <button class="btn-primary" id="downloadBtn"><i class="ti ti-download" aria-hidden="true"></i> Download</button>
                             <button class="btn-sm" id="findSimilarBtn"><i class="ti ti-copy" aria-hidden="true"></i> Query with match</button>
+                            <button type="button" class="btn-sm" id="inspectEmbeddingBtn"><i class="ti ti-vector-triangle" aria-hidden="true"></i> Inspect embedding</button>
                         </div>
                     </div>
 
@@ -271,6 +278,7 @@
                             <div class="meta-kv"><span class="meta-kv-key">Resolution</span><span id="md-res" class="meta-kv-value">—</span></div>
                             <div class="meta-kv"><span class="meta-kv-key">Process level</span><span class="meta-kv-value">L2A</span></div>
                         </div>
+                        <div class="meta-card embedding-card" id="viewerEmbeddingBox" style="display:none;"></div>
                     </div>
                 </div>
             </div>

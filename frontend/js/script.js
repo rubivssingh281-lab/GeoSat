@@ -45,6 +45,8 @@
     const queryPreviewImg = document.getElementById('queryPreviewImg');
     const queryPreviewLabel = document.getElementById('queryPreviewLabel');
     const clearQueryPreviewBtn = document.getElementById('clearQueryPreviewBtn');
+    const inspectQueryEmbeddingBtn = document.getElementById('inspectQueryEmbeddingBtn');
+    const queryEmbeddingBox = document.getElementById('queryEmbeddingBox');
     const queryPreviewBadge = document.getElementById('queryPreviewBadge');
     const uploadHint = document.getElementById('uploadHint');
     const archiveTabLabel = document.getElementById('archiveTabLabel');
@@ -71,6 +73,8 @@
     const resultsFilterInput = document.getElementById('resultsFilterInput');
     const resultsSortSelect = document.getElementById('resultsSortSelect');
     const toggleLayoutBtn = document.getElementById('toggleLayoutBtn');
+    const exportCsvBtn = document.getElementById('exportCsvBtn');
+    const exportJsonBtn = document.getElementById('exportJsonBtn');
 
     // Viewer elements
 
@@ -99,6 +103,8 @@
     const mdRes = document.getElementById('md-res');
     const downloadBtn = document.getElementById('downloadBtn');
     const findSimilarBtn = document.getElementById('findSimilarBtn');
+    const inspectEmbeddingBtn = document.getElementById('inspectEmbeddingBtn');
+    const viewerEmbeddingBox = document.getElementById('viewerEmbeddingBox');
 
     // Dashboard
 
@@ -277,6 +283,10 @@
             queryPreviewCard.style.display = 'none';
             queryPreviewImg.src = 'images/placeholder.svg';
             queryPreviewLabel.textContent = '—';
+        }
+        if (queryEmbeddingBox) {
+            queryEmbeddingBox.style.display = 'none';
+            queryEmbeddingBox.innerHTML = '';
         }
     }
 
@@ -807,6 +817,161 @@
         toggleLayoutBtn.classList.toggle('active-toggle');
     });
 
+    function sanitizeCsvCell(val) {
+        const str = String(val ?? '');
+        const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+        return `"${safe.replaceAll('"', '""')}"`;
+    }
+
+    function triggerDownloadBlob(filename, content, mimeType) {
+        const blob = new Blob([content], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function collectExportRows() {
+        if (batchResultsSection && batchResultsSection.style.display !== 'none' && batchResults.length > 0) {
+            const rows = [];
+            batchResults.forEach(group => {
+                (group.results || []).forEach((r, idx) => {
+                    rows.push({
+                        query: group.query,
+                        direction: lastQueryDirection,
+                        rank: r.rank || idx + 1,
+                        filename: r.filename,
+                        score: r.score,
+                        match_percent: r.match_percent,
+                        image_url: r.image_url,
+                    });
+                });
+            });
+            return rows;
+        }
+        const source = visibleResults.length ? visibleResults : currentResults;
+        return source.map((r, idx) => ({
+            query: currentQueryPreviewName || 'query',
+            direction: lastQueryDirection,
+            rank: r.rank || idx + 1,
+            filename: r.filename,
+            score: r.score,
+            match_percent: r.match_percent,
+            image_url: r.image_url,
+        }));
+    }
+
+    exportJsonBtn?.addEventListener('click', () => {
+        const rows = collectExportRows();
+        if (!rows.length) {
+            showToast('Run a search before exporting results.', 'info');
+            return;
+        }
+        triggerDownloadBlob(
+            `geosat_results_${Date.now()}.json`,
+            JSON.stringify({ direction: lastQueryDirection, count: rows.length, results: rows }, null, 2),
+            'application/json'
+        );
+        showToast(`Exported ${rows.length} rows to JSON.`, 'success');
+    });
+
+    exportCsvBtn?.addEventListener('click', () => {
+        const rows = collectExportRows();
+        if (!rows.length) {
+            showToast('Run a search before exporting results.', 'info');
+            return;
+        }
+        const headers = ['query', 'direction', 'rank', 'filename', 'score', 'match_percent', 'image_url'];
+        const lines = [headers.join(',')];
+        rows.forEach(row => {
+            lines.push(headers.map(h => sanitizeCsvCell(row[h])).join(','));
+        });
+        triggerDownloadBlob(
+            `geosat_results_${Date.now()}.csv`,
+            lines.join('\n'),
+            'text/csv;charset=utf-8'
+        );
+        showToast(`Exported ${rows.length} rows to CSV.`, 'success');
+    });
+
+    function renderEmbeddingSummary(container, data) {
+        if (!container) return;
+        const vec = Array.isArray(data.embedding) ? data.embedding : [];
+        const bucketCount = 32;
+        const bucketSize = Math.max(1, Math.floor(vec.length / bucketCount));
+        const bars = [];
+        for (let i = 0; i < bucketCount; i++) {
+            const slice = vec.slice(i * bucketSize, (i + 1) * bucketSize);
+            const avg = slice.length ? slice.reduce((a, b) => a + b, 0) / slice.length : 0;
+            const height = Math.max(2, Math.min(18, Math.round(Math.abs(avg) * 180)));
+            const y = avg >= 0 ? 20 - height : 20;
+            const fill = avg >= 0 ? '#2563eb' : '#f59e0b';
+            bars.push(`<rect x="${i * 8 + 1}" y="${y}" width="6" height="${height}" rx="1" fill="${fill}" />`);
+        }
+
+        const topDims = vec
+            .map((val, idx) => ({ idx, val }))
+            .sort((a, b) => Math.abs(b.val) - Math.abs(a.val))
+            .slice(0, 5);
+
+        container.innerHTML = `
+            <div class="meta-section-label">256-D Embedding · ${escapeHtml(String(data.kind || '').toUpperCase())}</div>
+            <div class="meta-kv"><span class="meta-kv-key">Query</span><span class="meta-kv-value">${escapeHtml(data.query || '—')}</span></div>
+            <div class="meta-kv"><span class="meta-kv-key">Dim / L2 norm</span><span class="meta-kv-value">${data.embedding_dimension ?? vec.length} · ${data.l2_norm ?? '1.0'}</span></div>
+            <div class="meta-kv"><span class="meta-kv-key">Encode time</span><span class="meta-kv-value">${data.latency_ms ?? '—'} ms${data.tta ? ' (TTA)' : ''}</span></div>
+            <svg class="embedding-sparkline" viewBox="0 0 ${bucketCount * 8} 40" preserveAspectRatio="none" aria-label="Embedding vector summary">
+                <line x1="0" y1="20" x2="${bucketCount * 8}" y2="20" stroke="currentColor" stroke-opacity="0.2" stroke-width="1" />
+                ${bars.join('')}
+            </svg>
+            <div class="embedding-dims-list">
+                ${topDims.map(d => `<span class="embedding-dim-chip">d[${d.idx}]=${d.val >= 0 ? '+' : ''}${Number(d.val).toFixed(3)}</span>`).join('')}
+            </div>
+        `;
+        container.style.display = 'block';
+    }
+
+    async function inspectEmbeddingFor({ file = null, filename = null, kind = 'sar', container }) {
+        const ttaEnabled = Boolean(ttaCheckbox && ttaCheckbox.checked);
+        try {
+            let fetchOptions;
+            if (file) {
+                const formData = new FormData();
+                formData.append('file', file);
+                formData.append('kind', kind);
+                formData.append('tta', String(ttaEnabled));
+                fetchOptions = { method: 'POST', headers: getAuthHeaders(), body: formData };
+            } else {
+                fetchOptions = {
+                    method: 'POST',
+                    headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ filename, kind, tta: ttaEnabled }),
+                };
+            }
+            const resp = await fetch(`${API_BASE}/api/embeddings/encode`, fetchOptions);
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+            renderEmbeddingSummary(container, data);
+            showToast(`Encoded ${kind.toUpperCase()} vector in ${data.latency_ms}ms.`, 'success');
+        } catch (err) {
+            showToast(`Embedding encode failed: ${err.message}`, 'error');
+        }
+    }
+
+    inspectQueryEmbeddingBtn?.addEventListener('click', () => {
+        const kind = getQueryKind();
+        if (selectedFile) {
+            inspectEmbeddingFor({ file: selectedFile, kind, container: queryEmbeddingBox });
+        } else if (selectedArchiveFile) {
+            inspectEmbeddingFor({ filename: selectedArchiveFile, kind, container: queryEmbeddingBox });
+        } else {
+            showToast('Select or upload an image first.', 'info');
+        }
+    });
+
     // ============================================================
                       // Animate Scroll bar
 
@@ -931,8 +1096,23 @@
             };
         }
 
+        if (viewerEmbeddingBox) {
+            viewerEmbeddingBox.style.display = 'none';
+            viewerEmbeddingBox.innerHTML = '';
+        }
+
         navigateTo('viewer');
     }
+
+    inspectEmbeddingBtn?.addEventListener('click', () => {
+        if (!selectedResult?.filename) return;
+        const targetKind = getTargetKind(lastQueryDirection);
+        inspectEmbeddingFor({
+            filename: selectedResult.filename,
+            kind: targetKind,
+            container: viewerEmbeddingBox,
+        });
+    });
 
     prevResultBtn?.addEventListener('click', () => {
         if (selectedResultIndex > 0) viewResult(selectedResultIndex - 1);
