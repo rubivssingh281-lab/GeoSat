@@ -1238,9 +1238,9 @@
     invalidateCacheBtn?.addEventListener('click', async () => {
         invalidateCacheBtn.disabled = true;
         try {
-            const resp = await fetch(`${API_BASE}/api/cache/invalidate`, {
+            const resp = await authFetch(`${API_BASE}/api/cache/invalidate`, {
                 method: 'POST',
-                headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ disk: false }),
             });
             const data = await resp.json().catch(() => ({}));
@@ -1333,8 +1333,10 @@
                         // Authentication & Session
 
     const AUTH_STORAGE_KEY = 'geosat_auth_token';
+    const AUTH_REFRESH_KEY = 'geosat_refresh_token';
     let authMode = 'login';
     let currentUser = null;
+    let refreshInFlight = null;
 
     const authStatusRow = document.getElementById('authStatusRow');
     const authModal = document.getElementById('authModal');
@@ -1345,8 +1347,48 @@
     const authError = document.getElementById('authError');
     const authSubmitBtn = document.getElementById('authSubmitBtn');
 
+    // Account Security & Admin RBAC modal refs
+    const accountModal = document.getElementById('accountModal');
+    const closeAccountBtn = document.getElementById('closeAccountBtn');
+    const adminTabBtn = document.getElementById('adminTabBtn');
+    const acctPanePassword = document.getElementById('acctPanePassword');
+    const acctPaneKeys = document.getElementById('acctPaneKeys');
+    const acctPaneAdmin = document.getElementById('acctPaneAdmin');
+    const passwordForm = document.getElementById('passwordForm');
+    const currentPasswordInput = document.getElementById('currentPasswordInput');
+    const newPasswordInput = document.getElementById('newPasswordInput');
+    const passwordMsg = document.getElementById('passwordMsg');
+    const changePasswordBtn = document.getElementById('changePasswordBtn');
+    const apiKeyForm = document.getElementById('apiKeyForm');
+    const apiKeyLabelInput = document.getElementById('apiKeyLabelInput');
+    const apiKeyScopesInput = document.getElementById('apiKeyScopesInput');
+    const createApiKeyBtn = document.getElementById('createApiKeyBtn');
+    const createdApiKeyBanner = document.getElementById('createdApiKeyBanner');
+    const createdApiKeyValue = document.getElementById('createdApiKeyValue');
+    const copyApiKeyBtn = document.getElementById('copyApiKeyBtn');
+    const apiKeysList = document.getElementById('apiKeysList');
+    const adminUsersList = document.getElementById('adminUsersList');
+    const auditEventFilter = document.getElementById('auditEventFilter');
+    const auditUsernameFilter = document.getElementById('auditUsernameFilter');
+    const refreshAuditBtn = document.getElementById('refreshAuditBtn');
+    const adminAuditList = document.getElementById('adminAuditList');
+
     function getAuthToken() {
         return sessionStorage.getItem(AUTH_STORAGE_KEY) || '';
+    }
+
+    function getRefreshToken() {
+        return sessionStorage.getItem(AUTH_REFRESH_KEY) || '';
+    }
+
+    function storeSessionTokens(data) {
+        if (data?.access_token) sessionStorage.setItem(AUTH_STORAGE_KEY, data.access_token);
+        if (data?.refresh_token) sessionStorage.setItem(AUTH_REFRESH_KEY, data.refresh_token);
+    }
+
+    function clearSessionTokens() {
+        sessionStorage.removeItem(AUTH_STORAGE_KEY);
+        sessionStorage.removeItem(AUTH_REFRESH_KEY);
     }
 
     function getAuthHeaders(extra = {}) {
@@ -1358,6 +1400,52 @@
         return headers;
     }
 
+    async function tryRefreshSession() {
+        const refreshToken = getRefreshToken();
+        if (!refreshToken) return false;
+        if (refreshInFlight) return refreshInFlight;
+
+        refreshInFlight = (async () => {
+            try {
+                const resp = await fetch(`${API_BASE}/api/auth/refresh`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ refresh_token: refreshToken }),
+                });
+                if (!resp.ok) throw new Error('Refresh rejected');
+                const data = await resp.json();
+                storeSessionTokens(data);
+                if (data.user) currentUser = data.user;
+                return true;
+            } catch {
+                clearSessionTokens();
+                currentUser = null;
+                renderAuthStatus();
+                return false;
+            } finally {
+                refreshInFlight = null;
+            }
+        })();
+        return refreshInFlight;
+    }
+
+    async function authFetch(url, options = {}) {
+        const resp = await fetch(url, {
+            ...options,
+            headers: getAuthHeaders(options.headers || {}),
+        });
+        if (resp.status === 401 && getRefreshToken()) {
+            const refreshed = await tryRefreshSession();
+            if (refreshed) {
+                return fetch(url, {
+                    ...options,
+                    headers: getAuthHeaders(options.headers || {}),
+                });
+            }
+        }
+        return resp;
+    }
+
     function renderAuthStatus() {
         if (!authStatusRow) return;
         if (currentUser) {
@@ -1366,9 +1454,13 @@
                     <span class="auth-user-name" title="${escapeHtml(currentUser.username)} (${escapeHtml(currentUser.role)})">
                         <i class="ti ti-user-check" aria-hidden="true"></i> ${escapeHtml(currentUser.username)}
                     </span>
-                    <button class="auth-logout-btn" id="logoutBtn" type="button">Sign out</button>
+                    <div class="account-row-actions">
+                        <button class="auth-logout-btn" id="accountSettingsBtn" type="button" title="Security, API keys & RBAC"><i class="ti ti-settings" aria-hidden="true"></i></button>
+                        <button class="auth-logout-btn" id="logoutBtn" type="button">Sign out</button>
+                    </div>
                 </div>
             `;
+            document.getElementById('accountSettingsBtn')?.addEventListener('click', () => openAccountModal('password'));
             document.getElementById('logoutBtn')?.addEventListener('click', handleLogout);
         } else {
             authStatusRow.innerHTML = `
@@ -1379,6 +1471,252 @@
             document.getElementById('openAuthBtn')?.addEventListener('click', () => openAuthModal('login'));
         }
     }
+
+    function switchAccountTab(tabName) {
+        document.querySelectorAll('[data-acct-tab]').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.acctTab === tabName);
+        });
+        if (acctPanePassword) acctPanePassword.style.display = tabName === 'password' ? 'flex' : 'none';
+        if (acctPaneKeys) acctPaneKeys.style.display = tabName === 'keys' ? 'flex' : 'none';
+        if (acctPaneAdmin) acctPaneAdmin.style.display = tabName === 'admin' ? 'flex' : 'none';
+        if (tabName === 'keys') loadApiKeys();
+        if (tabName === 'admin' && currentUser?.role === 'admin') {
+            loadAdminUsers();
+            loadAdminAudit();
+        }
+    }
+
+    function openAccountModal(tab = 'password') {
+        if (!accountModal || !currentUser) return;
+        if (adminTabBtn) {
+            adminTabBtn.style.display = currentUser.role === 'admin' ? '' : 'none';
+        }
+        if (passwordMsg) passwordMsg.style.display = 'none';
+        if (createdApiKeyBanner) createdApiKeyBanner.style.display = 'none';
+        accountModal.style.display = 'flex';
+        switchAccountTab(tab);
+    }
+
+    function closeAccountModal() {
+        if (accountModal) accountModal.style.display = 'none';
+    }
+
+    document.querySelectorAll('[data-acct-tab]').forEach(btn => {
+        btn.addEventListener('click', () => switchAccountTab(btn.dataset.acctTab || 'password'));
+    });
+    closeAccountBtn?.addEventListener('click', closeAccountModal);
+    accountModal?.addEventListener('click', (e) => {
+        if (e.target === accountModal) closeAccountModal();
+    });
+
+    passwordForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (passwordMsg) passwordMsg.style.display = 'none';
+        if (changePasswordBtn) changePasswordBtn.disabled = true;
+        try {
+            const resp = await authFetch(`${API_BASE}/api/auth/password`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    current_password: currentPasswordInput?.value || '',
+                    new_password: newPasswordInput?.value || '',
+                }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+            if (currentPasswordInput) currentPasswordInput.value = '';
+            if (newPasswordInput) newPasswordInput.value = '';
+            clearSessionTokens();
+            currentUser = null;
+            renderAuthStatus();
+            closeAccountModal();
+            openAuthModal('login');
+            showToast(`Password rotated (v${data.token_version}). Sign in with your new password.`, 'success');
+        } catch (err) {
+            if (passwordMsg) {
+                passwordMsg.textContent = err.message;
+                passwordMsg.style.display = 'block';
+            }
+        } finally {
+            if (changePasswordBtn) changePasswordBtn.disabled = false;
+        }
+    });
+
+    async function loadApiKeys() {
+        if (!apiKeysList) return;
+        apiKeysList.innerHTML = '<div class="archive-loading">Loading API keys...</div>';
+        try {
+            const resp = await authFetch(`${API_BASE}/api/auth/keys`);
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+            const keys = data.keys || [];
+            if (!keys.length) {
+                apiKeysList.innerHTML = '<div class="archive-loading">No API keys created yet.</div>';
+                return;
+            }
+            apiKeysList.innerHTML = '';
+            keys.forEach(k => {
+                const row = document.createElement('div');
+                row.className = 'account-row';
+                row.innerHTML = `
+                    <div class="account-row-meta">
+                        <div class="account-row-title">${escapeHtml(k.label)} · <code>${escapeHtml(k.key_prefix)}...</code></div>
+                        <div class="account-row-sub">scopes: ${escapeHtml((k.scopes || []).join(', '))} · ${k.is_revoked ? 'REVOKED' : 'ACTIVE'}</div>
+                    </div>
+                    <div class="account-row-actions"></div>
+                `;
+                const actions = row.querySelector('.account-row-actions');
+                if (!k.is_revoked) {
+                    const revBtn = document.createElement('button');
+                    revBtn.type = 'button';
+                    revBtn.className = 'btn-sm';
+                    revBtn.textContent = 'Revoke';
+                    revBtn.addEventListener('click', async () => {
+                        const r = await authFetch(`${API_BASE}/api/auth/keys/${k.id}`, { method: 'DELETE' });
+                        if (r.ok) {
+                            showToast(`Revoked key ${k.key_prefix}`, 'info');
+                            loadApiKeys();
+                        }
+                    });
+                    actions.appendChild(revBtn);
+                }
+                apiKeysList.appendChild(row);
+            });
+        } catch (err) {
+            apiKeysList.innerHTML = `<div class="archive-loading">${escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    apiKeyForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (createApiKeyBtn) createApiKeyBtn.disabled = true;
+        const label = (apiKeyLabelInput?.value || 'default').trim() || 'default';
+        const scopes = (apiKeyScopesInput?.value || 'read,retrieve')
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean);
+        try {
+            const resp = await authFetch(`${API_BASE}/api/auth/keys`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ label, scopes: scopes.length ? scopes : ['read', 'retrieve'] }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+            if (createdApiKeyValue && createdApiKeyBanner) {
+                createdApiKeyValue.textContent = data.api_key;
+                createdApiKeyBanner.style.display = 'block';
+            }
+            showToast('Scoped API key minted.', 'success');
+            loadApiKeys();
+        } catch (err) {
+            showToast(`Failed to mint API key: ${err.message}`, 'error');
+        } finally {
+            if (createApiKeyBtn) createApiKeyBtn.disabled = false;
+        }
+    });
+
+    copyApiKeyBtn?.addEventListener('click', async () => {
+        const val = createdApiKeyValue?.textContent || '';
+        if (!val) return;
+        await navigator.clipboard?.writeText(val).catch(() => {});
+        showToast('API key copied to clipboard.', 'info');
+    });
+
+    async function loadAdminUsers() {
+        if (!adminUsersList) return;
+        adminUsersList.innerHTML = '<div class="archive-loading">Loading users...</div>';
+        try {
+            const resp = await authFetch(`${API_BASE}/api/auth/users`);
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+            const users = data.users || [];
+            adminUsersList.innerHTML = '';
+            users.forEach(u => {
+                const row = document.createElement('div');
+                row.className = 'account-row';
+                row.innerHTML = `
+                    <div class="account-row-meta">
+                        <div class="account-row-title">${escapeHtml(u.username)} (${escapeHtml(u.role)})</div>
+                        <div class="account-row-sub">v${u.token_version ?? 1} · ${u.is_active ? 'active' : 'disabled'}</div>
+                    </div>
+                    <div class="account-row-actions"></div>
+                `;
+                const actions = row.querySelector('.account-row-actions');
+                if (u.username !== currentUser?.username) {
+                    const roleBtn = document.createElement('button');
+                    roleBtn.type = 'button';
+                    roleBtn.className = 'btn-sm';
+                    const nextRole = u.role === 'admin' ? 'analyst' : 'admin';
+                    roleBtn.textContent = `Set ${nextRole}`;
+                    roleBtn.addEventListener('click', async () => {
+                        const r = await authFetch(`${API_BASE}/api/auth/users/${encodeURIComponent(u.username)}`, {
+                            method: 'PATCH',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ role: nextRole }),
+                        });
+                        if (r.ok) {
+                            showToast(`Updated ${u.username} to ${nextRole}.`, 'success');
+                            loadAdminUsers();
+                        }
+                    });
+                    const activeBtn = document.createElement('button');
+                    activeBtn.type = 'button';
+                    activeBtn.className = 'btn-sm';
+                    activeBtn.textContent = u.is_active ? 'Disable' : 'Enable';
+                    activeBtn.addEventListener('click', async () => {
+                        const r = await authFetch(`${API_BASE}/api/auth/users/${encodeURIComponent(u.username)}`, {
+                            method: 'PATCH',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ is_active: !u.is_active }),
+                        });
+                        if (r.ok) {
+                            showToast(`${u.is_active ? 'Disabled' : 'Enabled'} ${u.username}.`, 'info');
+                            loadAdminUsers();
+                        }
+                    });
+                    actions.appendChild(roleBtn);
+                    actions.appendChild(activeBtn);
+                }
+                adminUsersList.appendChild(row);
+            });
+        } catch (err) {
+            adminUsersList.innerHTML = `<div class="archive-loading">${escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    async function loadAdminAudit() {
+        if (!adminAuditList) return;
+        adminAuditList.innerHTML = '<div class="archive-loading">Loading audit log...</div>';
+        const params = new URLSearchParams({ limit: '25' });
+        const ev = auditEventFilter?.value?.trim();
+        const un = auditUsernameFilter?.value?.trim();
+        if (ev) params.set('event', ev);
+        if (un) params.set('username', un);
+
+        try {
+            const resp = await authFetch(`${API_BASE}/api/auth/audit?${params.toString()}`);
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+            const events = data.events || [];
+            if (!events.length) {
+                adminAuditList.innerHTML = '<div class="archive-loading">No matching audit entries.</div>';
+                return;
+            }
+            adminAuditList.innerHTML = events.map(evItem => `
+                <div class="account-row">
+                    <div class="account-row-meta">
+                        <div class="account-row-title">${escapeHtml(evItem.event)} · ${escapeHtml(evItem.username || 'anon')}</div>
+                        <div class="account-row-sub">${escapeHtml(evItem.detail || '')} (${escapeHtml(evItem.client_ip || '')})</div>
+                    </div>
+                </div>
+            `).join('');
+        } catch (err) {
+            adminAuditList.innerHTML = `<div class="archive-loading">${escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    refreshAuditBtn?.addEventListener('click', loadAdminAudit);
 
     function openAuthModal(mode = 'login') {
         authMode = mode;
@@ -1429,7 +1767,7 @@
             if (!response.ok) {
                 throw new Error(data.error || `Authentication failed (HTTP ${response.status})`);
             }
-            sessionStorage.setItem(AUTH_STORAGE_KEY, data.access_token);
+            storeSessionTokens(data);
             currentUser = data.user;
             authPassword.value = '';
             renderAuthStatus();
@@ -1451,7 +1789,7 @@
                 headers: getAuthHeaders(),
             }).catch(() => {});
         }
-        sessionStorage.removeItem(AUTH_STORAGE_KEY);
+        clearSessionTokens();
         currentUser = null;
         renderAuthStatus();
         showToast('Signed out cleanly.', 'info');
@@ -1459,18 +1797,16 @@
 
     async function checkAuthSession() {
         const token = getAuthToken();
-        if (!token) {
+        if (!token && !getRefreshToken()) {
             renderAuthStatus();
             return;
         }
         try {
-            const response = await fetch(`${API_BASE}/api/auth/me`, {
-                headers: getAuthHeaders(),
-            });
+            const response = await authFetch(`${API_BASE}/api/auth/me`);
             if (!response.ok) throw new Error('Session expired');
             currentUser = await response.json();
         } catch {
-            sessionStorage.removeItem(AUTH_STORAGE_KEY);
+            clearSessionTokens();
             currentUser = null;
         }
         renderAuthStatus();

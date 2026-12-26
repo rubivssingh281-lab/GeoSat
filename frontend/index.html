@@ -386,6 +386,71 @@
 
 <div id="toastContainer" class="toast-container" aria-live="polite"></div>
 
+<!-- ===== ACCOUNT SECURITY & RBAC CONSOLE MODAL ===== -->
+<div class="auth-modal-backdrop" id="accountModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle">
+    <div class="auth-modal-card account-modal-card">
+        <div class="auth-modal-header">
+            <h3 id="accountModalTitle"><i class="ti ti-key" aria-hidden="true"></i> Security &amp; Access Console</h3>
+            <button type="button" class="auth-close-btn" id="closeAccountBtn" aria-label="Close">&times;</button>
+        </div>
+        <div class="auth-mode-tabs account-tabs">
+            <button type="button" class="auth-mode-tab active" data-acct-tab="password">Password</button>
+            <button type="button" class="auth-mode-tab" data-acct-tab="keys">API Keys</button>
+            <button type="button" class="auth-mode-tab" id="adminTabBtn" data-acct-tab="admin" style="display:none;">Admin RBAC</button>
+        </div>
+
+        <div id="acctPanePassword" class="account-pane">
+            <form id="passwordForm" class="auth-form">
+                <div class="auth-field">
+                    <label for="currentPasswordInput">Current password</label>
+                    <input id="currentPasswordInput" type="password" autocomplete="current-password" required />
+                </div>
+                <div class="auth-field">
+                    <label for="newPasswordInput">New password</label>
+                    <input id="newPasswordInput" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="Min 8 chars (letters + digits)" required />
+                </div>
+                <div class="auth-error" id="passwordMsg" style="display:none;"></div>
+                <button type="submit" class="auth-submit-btn" id="changePasswordBtn">Rotate password &amp; revoke sessions</button>
+            </form>
+        </div>
+
+        <div id="acctPaneKeys" class="account-pane" style="display:none;">
+            <form id="apiKeyForm" class="auth-form api-key-form">
+                <div class="auth-field">
+                    <label for="apiKeyLabelInput">Key label</label>
+                    <input id="apiKeyLabelInput" type="text" maxlength="64" placeholder="ci-ingest" value="ci-ingest" />
+                </div>
+                <div class="auth-field">
+                    <label for="apiKeyScopesInput">Scopes (comma-separated)</label>
+                    <input id="apiKeyScopesInput" type="text" value="read, retrieve" placeholder="read, retrieve" />
+                </div>
+                <button type="submit" class="auth-submit-btn" id="createApiKeyBtn">Mint X-API-Key</button>
+            </form>
+            <div class="api-key-secret-banner" id="createdApiKeyBanner" style="display:none;">
+                <div class="stat-label">Copy secret now (shown once)</div>
+                <div class="api-key-secret-row">
+                    <code id="createdApiKeyValue"></code>
+                    <button type="button" class="btn-sm" id="copyApiKeyBtn">Copy</button>
+                </div>
+            </div>
+            <div class="account-list" id="apiKeysList"></div>
+        </div>
+
+        <div id="acctPaneAdmin" class="account-pane" style="display:none;">
+            <div class="meta-section-label">Registered users</div>
+            <div class="account-list" id="adminUsersList"></div>
+
+            <div class="meta-section-label" style="margin-top:14px;">Security audit log</div>
+            <div class="audit-filter-row">
+                <input id="auditEventFilter" type="text" class="results-filter-input" placeholder="Event (e.g. LOGIN_SUCCESS)" />
+                <input id="auditUsernameFilter" type="text" class="results-filter-input" placeholder="Username" />
+                <button type="button" class="btn-sm" id="refreshAuditBtn"><i class="ti ti-refresh" aria-hidden="true"></i></button>
+            </div>
+            <div class="account-list" id="adminAuditList"></div>
+        </div>
+    </div>
+</div>
+
 <!-- ===== JAVASCRIPT ===== -->
 <script src="js/script.js"></script>
 </body>
