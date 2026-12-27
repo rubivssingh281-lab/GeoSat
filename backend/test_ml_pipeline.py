@@ -25,14 +25,18 @@ from train import (
     build_lr_scheduler,
     contrastive_loss,
     export_torchscript_models,
+    extract_scene_id,
     set_random_seed,
     split_paired_files,
     train,
 )
 from evaluate import (
+    apply_query_expansion_rerank,
+    compute_bootstrap_ci,
     compute_embedding_diagnostics,
     compute_retrieval_metrics_from_sims,
     encode_with_optional_tta,
+    evaluate_cross_modal,
     find_hardest_queries,
     format_benchmark_markdown,
 )
@@ -505,3 +509,195 @@ def test_dihedral_tta_auroc_and_markdown_export():
     })
     assert "Bidirectional Mean" in md
     assert "Pairwise AUROC=1.0000" in md
+
+
+def test_scene_aware_splitting_prevents_roi_leakage():
+    assert extract_scene_id("ROIs1868_summer_s1_59_p10.png") == "ROIs1868_summer_s1_59"
+    assert extract_scene_id("ROIs1999_winter_s1_12_p99.png") == "ROIs1999_winter_s1_12"
+
+    files = [
+        f"ROIs100_spring_s1_{roi}_p{patch}.png"
+        for roi in range(1, 6)
+        for patch in range(1, 4)
+    ]
+    train_files, val_files = split_paired_files(
+        files, val_split=0.25, seed=7, split_strategy="scene"
+    )
+    train_scenes = {extract_scene_id(f) for f in train_files}
+    val_scenes = {extract_scene_id(f) for f in val_files}
+    assert train_scenes and val_scenes
+    assert train_scenes.isdisjoint(val_scenes)
+
+    with pytest.raises(ValueError, match="split_strategy"):
+        split_paired_files(files, split_strategy="invalid")
+
+
+def test_grad_accum_learnable_temp_and_recall_selection(tmp_path, monkeypatch):
+    sar_dir = tmp_path / "sar"
+    optical_dir = tmp_path / "optical"
+    save_dir = tmp_path / "saved_model"
+    sar_dir.mkdir()
+    optical_dir.mkdir()
+    save_dir.mkdir()
+
+    for scene in range(4):
+        for patch in range(2):
+            fname = f"ROIs2026_summer_s1_{scene}_p{patch}.png"
+            img = Image.new("L", (16, 16))
+            img.putdata([(x * 5 + y * 3 + scene * 29 + patch) % 256 for y in range(16) for x in range(16)])
+            img.save(sar_dir / fname)
+            img.convert("RGB").save(optical_dir / fname)
+
+    class TinyEncoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = nn.AdaptiveAvgPool2d(1)
+            self.projection = nn.Linear(3, 4)
+
+        def forward(self, image):
+            return F.normalize(self.projection(self.pool(image).flatten(1)), dim=1)
+
+    monkeypatch.setattr(ml_training, "get_data_dirs", lambda: (sar_dir, optical_dir))
+    monkeypatch.setattr(ml_training, "Encoder", TinyEncoder)
+    monkeypatch.setattr(ml_training, "SAVE_DIR", save_dir)
+    monkeypatch.setattr(ml_training, "TRAINING_STATE_PATH", save_dir / "training_state.pth")
+    monkeypatch.setattr(ml_training, "DEVICE", torch.device("cpu"))
+    monkeypatch.setattr(ml_training, "NUM_WORKERS", 0)
+    monkeypatch.setattr(ml_training, "PIN_MEMORY", False)
+
+    ml_training.train(
+        epochs=2,
+        max_samples=None,
+        batch_size=2,
+        lr=1e-3,
+        val_split=0.25,
+        augment=False,
+        seed=11,
+        grad_accum_steps=2,
+        learnable_temp=True,
+        ema_decay=0.5,
+        select_best_by="recall_1",
+        split_strategy="scene",
+    )
+
+    history_data = json.loads((save_dir / "training_history.json").read_text(encoding="utf-8"))
+    assert history_data["grad_accum_steps"] == 2
+    assert history_data["effective_batch_size"] == 4
+    assert history_data["learnable_temp"] is True
+    assert history_data["select_best_by"] == "recall_1"
+    assert history_data["split_strategy"] == "scene"
+    assert "effective_temp" in history_data["history"][-1]
+    assert "ema_val_loss" in history_data["history"][-1]
+
+    state = ml_training._load_training_state(save_dir / "training_state.pth")
+    assert "logit_scale" in state
+
+
+def test_query_expansion_rerank_and_bootstrap_ci(tmp_path):
+    q = F.normalize(torch.eye(4), dim=1)
+    g = F.normalize(torch.eye(4), dim=1)
+    sims = apply_query_expansion_rerank(q, g, top_m=2, alpha=0.3)
+    assert sims.shape == (4, 4)
+    assert torch.argmax(sims, dim=1).tolist() == [0, 1, 2, 3]
+
+    with pytest.raises(ValueError, match="top_m"):
+        apply_query_expansion_rerank(q, g, top_m=0)
+    with pytest.raises(ValueError, match="alpha"):
+        apply_query_expansion_rerank(q, g, alpha=1.5)
+
+    ci = compute_bootstrap_ci(torch.eye(5), k_values=(1, 5), n_bootstrap=50, seed=42)
+    assert ci["R@1"] == [100.0, 100.0]
+    assert ci["MRR"] == [1.0, 1.0]
+
+    # End-to-end evaluate_cross_modal with rerank + bootstrap
+    sar_dir = tmp_path / "sar"
+    opt_dir = tmp_path / "optical"
+    sar_dir.mkdir()
+    opt_dir.mkdir()
+    names = []
+    for i in range(4):
+        fname = f"tile_{i}.png"
+        names.append(fname)
+        im = Image.new("L", (16, 16), color=40 * (i + 1))
+        im.save(sar_dir / fname)
+        im.convert("RGB").save(opt_dir / fname)
+
+    import evaluate as ml_eval
+    sar_enc = Encoder(embedding_dim=16).to(ml_eval.DEVICE).eval()
+    opt_enc = Encoder(embedding_dim=16).to(ml_eval.DEVICE).eval()
+    report = evaluate_cross_modal(
+        sar_enc,
+        opt_enc,
+        sar_dir,
+        opt_dir,
+        names,
+        k_values=(1, 3),
+        rerank=True,
+        rerank_top_m=2,
+        rerank_alpha=0.25,
+        bootstrap_samples=30,
+    )
+    assert report["rerank"] is True
+    assert "symmetry_gap_r1" in report["mean_bidirectional"]
+    assert "confidence_intervals" in report
+    assert "R@1" in report["confidence_intervals"]["sar_to_optical"]
+
+
+def test_cli_bidirectional_and_rerank_retrieval(tmp_path, monkeypatch):
+    import test_retrieval
+
+    sar_dir = tmp_path / "sar"
+    opt_dir = tmp_path / "optical"
+    save_dir = tmp_path / "saved_model"
+    sar_dir.mkdir()
+    opt_dir.mkdir()
+    save_dir.mkdir()
+
+    for i in range(3):
+        fname = f"scene_{i}.png"
+        img = Image.new("L", (16, 16), color=50 * (i + 1))
+        img.save(sar_dir / fname)
+        img.convert("RGB").save(opt_dir / fname)
+
+    class TinyEncoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.pool = nn.AdaptiveAvgPool2d(1)
+            self.proj = nn.Linear(3, 4)
+
+        def forward(self, x):
+            return F.normalize(self.proj(self.pool(x).flatten(1)), dim=1)
+
+    s_enc = TinyEncoder().eval()
+    o_enc = TinyEncoder().eval()
+    torch.save(s_enc.state_dict(), save_dir / "sar_encoder.pth")
+    torch.save(o_enc.state_dict(), save_dir / "optical_encoder.pth")
+
+    monkeypatch.setattr(test_retrieval, "DEVICE", torch.device("cpu"))
+    monkeypatch.setattr(test_retrieval, "Encoder", TinyEncoder)
+    monkeypatch.setattr(test_retrieval, "SAR_DIR", str(sar_dir))
+    monkeypatch.setattr(test_retrieval, "OPTICAL_DIR", str(opt_dir))
+    monkeypatch.setattr(test_retrieval, "SAR_MODEL", str(save_dir / "sar_encoder.pth"))
+    monkeypatch.setattr(test_retrieval, "OPTICAL_MODEL", str(save_dir / "optical_encoder.pth"))
+    monkeypatch.setattr(test_retrieval, "SAR_EMBEDDING_CACHE_PATH", str(save_dir / "sar_embeddings.pt"))
+    monkeypatch.setattr(test_retrieval, "SAR_EMBEDDING_FILES_LIST", str(save_dir / "sar_files.txt"))
+    monkeypatch.setattr(test_retrieval, "NUM_WORKERS", 0)
+    monkeypatch.setattr(test_retrieval, "PIN_MEMORY", False)
+
+    out_json = tmp_path / "cli_out.json"
+    matches = test_retrieval.retrieve_top_k(
+        "scene_0.png",
+        k=2,
+        refresh_cache=True,
+        no_show=True,
+        direction="optical_to_sar",
+        rerank=True,
+        rerank_top_m=2,
+        rerank_alpha=0.25,
+        json_out=str(out_json),
+    )
+    assert len(matches) == 2
+    exported = json.loads(out_json.read_text(encoding="utf-8"))
+    assert exported["direction"] == "optical_to_sar"
+    assert exported["rerank"] is True
+    assert exported["true_rank"] is not None and exported["true_rank"] >= 1
