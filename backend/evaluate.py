@@ -141,6 +141,82 @@ def compute_embedding_diagnostics(
     }
 
 
+def apply_query_expansion_rerank(
+    query_embeddings: torch.Tensor,
+    gallery_embeddings: torch.Tensor,
+    top_m: int = 3,
+    alpha: float = 0.3,
+    scale: float = 10.0,
+) -> torch.Tensor:
+    """Blend each normalized query with softmax-weighted top-m gallery matches and re-score."""
+    if top_m < 1:
+        raise ValueError("top_m must be at least 1.")
+    if not (0.0 <= alpha <= 1.0):
+        raise ValueError("alpha must be in [0.0, 1.0].")
+
+    q_norm = F.normalize(query_embeddings.float(), dim=1)
+    g_norm = F.normalize(gallery_embeddings.float(), dim=1)
+    base_sims = torch.matmul(q_norm, g_norm.T)
+
+    if g_norm.size(0) < 2 or alpha == 0.0:
+        return base_sims
+
+    eff_m = min(top_m, g_norm.size(0))
+    init_scores, init_indices = torch.topk(base_sims, k=eff_m, dim=1)
+    weights = F.softmax(init_scores * scale, dim=1)  # (Q, eff_m)
+    neighbors = g_norm[init_indices]  # (Q, eff_m, D)
+    neighbor_vec = torch.bmm(weights.unsqueeze(1), neighbors).squeeze(1)  # (Q, D)
+    expanded = F.normalize((1.0 - alpha) * q_norm + alpha * neighbor_vec, dim=1)
+    return torch.matmul(expanded, g_norm.T)
+
+
+def compute_bootstrap_ci(
+    sim_matrix: torch.Tensor,
+    k_values: tuple[int, ...] = (1, 5, 10),
+    n_bootstrap: int = 500,
+    ci: float = 0.95,
+    seed: int = 42,
+) -> dict[str, list[float]]:
+    """Compute vectorized non-parametric bootstrap confidence intervals for Recall@K and MRR."""
+    if sim_matrix.ndim != 2 or sim_matrix.size(0) != sim_matrix.size(1):
+        raise ValueError("sim_matrix must be a square 2D tensor.")
+    if n_bootstrap < 1:
+        raise ValueError("n_bootstrap must be at least 1.")
+    if not (0.0 < ci < 1.0):
+        raise ValueError("ci must be strictly between 0.0 and 1.0.")
+
+    n = sim_matrix.size(0)
+    if n == 0:
+        return {}
+
+    sorted_indices = torch.argsort(sim_matrix.detach().cpu(), dim=1, descending=True)
+    targets = torch.arange(n).unsqueeze(1)
+    ranks = (sorted_indices == targets).nonzero(as_tuple=False)[:, 1].float() + 1.0
+
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    boot_idx = torch.randint(0, n, (n_bootstrap, n), generator=gen)
+    boot_ranks = ranks[boot_idx]
+
+    alpha_half = (1.0 - ci) / 2.0
+    low_q = alpha_half
+    high_q = 1.0 - alpha_half
+
+    intervals: dict[str, list[float]] = {}
+    for k in k_values:
+        r_samples = (boot_ranks <= k).float().mean(dim=1) * 100.0
+        intervals[f"R@{k}"] = [
+            round(float(torch.quantile(r_samples, low_q).item()), 2),
+            round(float(torch.quantile(r_samples, high_q).item()), 2),
+        ]
+
+    mrr_samples = (1.0 / boot_ranks).mean(dim=1)
+    intervals["MRR"] = [
+        round(float(torch.quantile(mrr_samples, low_q).item()), 4),
+        round(float(torch.quantile(mrr_samples, high_q).item()), 4),
+    ]
+    return intervals
+
+
 def encode_with_optional_tta(
     encoder: Encoder,
     batch_tensor: torch.Tensor,
@@ -207,6 +283,11 @@ def evaluate_cross_modal(
     k_values: tuple[int, ...] = (1, 5, 10),
     use_tta: bool = False,
     tta_mode: str = "flip",
+    rerank: bool = False,
+    rerank_top_m: int = 3,
+    rerank_alpha: float = 0.3,
+    bootstrap_samples: int = 0,
+    seed: int = 42,
 ) -> dict[str, Any]:
     """Encode all paired images and evaluate both SAR->Optical and Optical->SAR cross-modal performance."""
     sar_encoder.eval()
@@ -242,13 +323,21 @@ def evaluate_cross_modal(
     sar_embeddings = torch.cat(all_sar_emb, dim=0)  # (N, D)
     opt_embeddings = torch.cat(all_opt_emb, dim=0)  # (N, D)
 
-    # Cosine similarity matrix: (N, N)
-    sims = torch.matmul(sar_embeddings, opt_embeddings.T)
+    if rerank:
+        sims_s2o = apply_query_expansion_rerank(
+            sar_embeddings, opt_embeddings, top_m=rerank_top_m, alpha=rerank_alpha
+        )
+        sims_o2s = apply_query_expansion_rerank(
+            opt_embeddings, sar_embeddings, top_m=rerank_top_m, alpha=rerank_alpha
+        )
+    else:
+        sims_s2o = torch.matmul(sar_embeddings, opt_embeddings.T)
+        sims_o2s = sims_s2o.T
 
-    sar_to_optical = compute_retrieval_metrics_from_sims(sims, k_values=k_values)
-    optical_to_sar = compute_retrieval_metrics_from_sims(sims.T, k_values=k_values)
+    sar_to_optical = compute_retrieval_metrics_from_sims(sims_s2o, k_values=k_values)
+    optical_to_sar = compute_retrieval_metrics_from_sims(sims_o2s, k_values=k_values)
     diagnostics = compute_embedding_diagnostics(sar_embeddings, opt_embeddings)
-    hardest_queries = find_hardest_queries(sims, files, top_n=5)
+    hardest_queries = find_hardest_queries(sims_s2o, files, top_n=5)
 
     # Compute overall mean metrics
     mean_metrics: dict[str, Any] = {}
@@ -256,15 +345,19 @@ def evaluate_cross_modal(
         mean_metrics[f"R@{k}"] = round((sar_to_optical[f"R@{k}"] + optical_to_sar[f"R@{k}"]) / 2.0, 2)
     mean_metrics["MRR"] = round((sar_to_optical["MRR"] + optical_to_sar["MRR"]) / 2.0, 4)
     mean_metrics["mAP"] = round((sar_to_optical["mAP"] + optical_to_sar["mAP"]) / 2.0, 4)
+    mean_metrics["symmetry_gap_r1"] = round(abs(sar_to_optical["R@1"] - optical_to_sar["R@1"]), 2)
 
     elapsed_sec = round(time.perf_counter() - started_at, 2)
 
-    return {
+    report: dict[str, Any] = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "evaluated_samples": len(files),
         "device": DEVICE.type,
         "use_tta": use_tta or tta_mode == "dihedral",
         "tta_mode": tta_mode if (use_tta or tta_mode == "dihedral") else "none",
+        "rerank": rerank,
+        "rerank_top_m": rerank_top_m if rerank else None,
+        "rerank_alpha": rerank_alpha if rerank else None,
         "elapsed_sec": elapsed_sec,
         "sar_to_optical": sar_to_optical,
         "optical_to_sar": optical_to_sar,
@@ -272,6 +365,17 @@ def evaluate_cross_modal(
         "embedding_diagnostics": diagnostics,
         "hardest_queries": hardest_queries,
     }
+    if bootstrap_samples > 0:
+        report["confidence_intervals"] = {
+            "bootstrap_samples": bootstrap_samples,
+            "sar_to_optical": compute_bootstrap_ci(
+                sims_s2o, k_values=k_values, n_bootstrap=bootstrap_samples, seed=seed
+            ),
+            "optical_to_sar": compute_bootstrap_ci(
+                sims_o2s, k_values=k_values, n_bootstrap=bootstrap_samples, seed=seed
+            ),
+        }
+    return report
 
 
 def format_benchmark_markdown(report: dict[str, Any]) -> str:
@@ -283,7 +387,7 @@ def format_benchmark_markdown(report: dict[str, Any]) -> str:
 
     lines = [
         f"## GeoSat Cross-Modal Retrieval Benchmark (N={report.get('evaluated_samples', 0)})",
-        f"- **Timestamp**: {report.get('timestamp', '—')} | **Device**: `{report.get('device', 'cpu')}` | **TTA**: `{report.get('tta_mode', 'none')}`",
+        f"- **Timestamp**: {report.get('timestamp', '—')} | **Device**: `{report.get('device', 'cpu')}` | **TTA**: `{report.get('tta_mode', 'none')}` | **Rerank**: `{report.get('rerank', False)}`",
         "",
         "| Direction | R@1 | R@5 | R@10 | MRR | MedR |",
         "|---|---|---|---|---|---|",
@@ -291,6 +395,11 @@ def format_benchmark_markdown(report: dict[str, Any]) -> str:
         f"| Optical -> SAR | {o2s.get('R@1', 0):.1f}% | {o2s.get('R@5', 0):.1f}% | {o2s.get('R@10', 0):.1f}% | {o2s.get('MRR', 0):.4f} | {o2s.get('MedianRank', 0):.1f} |",
         f"| **Bidirectional Mean** | **{mean.get('R@1', 0):.1f}%** | **{mean.get('R@5', 0):.1f}%** | **{mean.get('R@10', 0):.1f}%** | **{mean.get('MRR', 0):.4f}** | — |",
     ]
+    ci = report.get("confidence_intervals")
+    if ci and "sar_to_optical" in ci:
+        s2o_r1 = ci["sar_to_optical"].get("R@1")
+        if s2o_r1:
+            lines.append(f"- **95% Bootstrap CI (S2O R@1, B={ci.get('bootstrap_samples', 0)})**: `[{s2o_r1[0]:.2f}%, {s2o_r1[1]:.2f}%]`")
     if diag:
         lines.extend([
             "",
@@ -318,6 +427,10 @@ def run_evaluation(
     tta_mode: str = "flip",
     use_ema: bool = False,
     export_md: Path | None = None,
+    rerank: bool = False,
+    rerank_top_m: int = 3,
+    rerank_alpha: float = 0.3,
+    bootstrap_samples: int = 0,
 ) -> dict[str, Any]:
     sar_dir, optical_dir = get_data_dirs()
 
@@ -354,7 +467,10 @@ def run_evaluation(
     load_model_weights(optical_encoder, opt_ckpt)
 
     effective_tta = use_tta or tta_mode == "dihedral"
-    print(f"Evaluating {len(common_files)} cross-modal pairs on {DEVICE.type} (TTA={tta_mode if effective_tta else 'off'})...")
+    print(
+        f"Evaluating {len(common_files)} cross-modal pairs on {DEVICE.type} "
+        f"(TTA={tta_mode if effective_tta else 'off'}, rerank={'on' if rerank else 'off'})..."
+    )
     report = evaluate_cross_modal(
         sar_encoder,
         optical_encoder,
@@ -364,6 +480,10 @@ def run_evaluation(
         k_values=k_values,
         use_tta=effective_tta,
         tta_mode=tta_mode,
+        rerank=rerank,
+        rerank_top_m=rerank_top_m,
+        rerank_alpha=rerank_alpha,
+        bootstrap_samples=bootstrap_samples,
     )
 
     s2o = report["sar_to_optical"]
@@ -414,6 +534,10 @@ if __name__ == "__main__":
     parser.add_argument("--export-md", type=Path, default=None, help="Export formatted Markdown benchmark summary")
     parser.add_argument("--tta", action="store_true", help="Enable Test-Time Augmentation")
     parser.add_argument("--tta-mode", choices=["flip", "dihedral"], default="flip", help="TTA augmentation strategy")
+    parser.add_argument("--rerank", action="store_true", help="Apply softmax neighbor query-expansion re-ranking")
+    parser.add_argument("--rerank-top-m", type=int, default=3, help="Top-M neighbors used for query expansion")
+    parser.add_argument("--rerank-alpha", type=float, default=0.3, help="Neighbor blend weight in [0, 1]")
+    parser.add_argument("--bootstrap", type=int, default=0, help="Bootstrap resamples for 95% confidence intervals (0 disables)")
     args = parser.parse_args()
 
     run_evaluation(
@@ -425,4 +549,8 @@ if __name__ == "__main__":
         tta_mode=args.tta_mode,
         use_ema=args.use_ema,
         export_md=args.export_md,
+        rerank=args.rerank,
+        rerank_top_m=args.rerank_top_m,
+        rerank_alpha=args.rerank_alpha,
+        bootstrap_samples=args.bootstrap,
     )
