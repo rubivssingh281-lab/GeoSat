@@ -108,8 +108,8 @@ When Layout A directories are not found, the scripts automatically fall back to 
 # Standard training with validation split and data augmentation
 python backend/train.py
 
-# Custom training with linear LR warmup, hard-negative mining, Model EMA, and TorchScript export
-python backend/train.py --epochs 15 --batch-size 64 --lr 1e-4 --warmup-epochs 2 --hard-negative-beta 1.5 --ema-decay 0.995 --sar-speckle 0.05 --export-torchscript
+# Custom training with linear LR warmup, learnable temperature, gradient accumulation, scene-grouped split, EMA & TorchScript export
+python backend/train.py --epochs 15 --batch-size 64 --grad-accum-steps 4 --learnable-temp --split-strategy scene --select-best-by recall_1 --warmup-epochs 2 --hard-negative-beta 1.5 --ema-decay 0.995 --sar-speckle 0.05 --export-torchscript
 
 # Resume an interrupted run, training until a total of 15 epochs is reached
 python backend/train.py --epochs 15 --resume
@@ -118,8 +118,10 @@ python backend/train.py --epochs 15 --resume
 The script trains both encoders end-to-end using symmetric InfoNCE contrastive loss with modern ML pipeline optimizations:
 - **Satellite & SAR Augmentations**: Synchronized horizontal/vertical flips + 90° dihedral rotations plus optional multiplicative SAR speckle noise (`--sar-speckle`).
 - **Pretrained Initialization & Regularization**: Optional `--pretrained` ImageNet ResNet18 backbones and projection head `--dropout`.
-- **Hard-Negative Weighted InfoNCE**: Optional `--hard-negative-beta` importance-weights visually similar negative pairs (Robinson et al., 2021) for sharper cross-modal discrimination.
-- **Model EMA & TorchScript Export**: `--ema-decay` maintains shadow weights (`ema_*.pth`), and `--export-torchscript` exports parity-verified `*.ts` inference graphs.
+- **Hard-Negative Weighted InfoNCE & Learnable Temperature**: Optional `--hard-negative-beta` importance-weights hard negatives (Robinson et al., 2021), and `--learnable-temp` optimizes a clamped CLIP-style `logit_scale` alongside encoder weights.
+- **Gradient Accumulation & Recall-Driven Checkpointing**: `--grad-accum-steps` scales effective batch size cleanly within 8 GB VRAM budgets, while `--select-best-by recall_1` can checkpoint `best_*.pth` by top-1 retrieval accuracy instead of validation loss.
+- **Scene-Aware Leakage-Free Splitting**: `--split-strategy scene` groups SEN12MS-style ROI patches so geographically adjacent tiles never leak across train and validation splits.
+- **Model EMA & TorchScript Export**: `--ema-decay` maintains shadow weights (`ema_*.pth`) with EMA validation telemetry (`ema_val_loss` / `ema_val_recall_1`), and `--export-torchscript` exports parity-verified `*.ts` inference graphs.
 - **Cosine Annealing with Linear Warmup**: Optional `--warmup-epochs` linearly ramps up LR (`LinearLR`) before decaying smoothly via `CosineAnnealingLR` down to `1e-6`.
 - **Throughput Telemetry**: Logs `epoch_duration_sec` and `samples_per_sec` per epoch in `saved_model/training_history.json`.
 - **Validation Split & Best Checkpointing**: Evaluates validation loss and Recall@1/Recall@5 after each epoch, saving `best_sar_encoder.pth` and `best_optical_encoder.pth` whenever validation improves.
@@ -149,8 +151,8 @@ Evaluate model retrieval accuracy across bidirectional matching (SAR $\to$ Optic
 # Run formal cross-modal evaluation on the dataset
 python backend/evaluate.py
 
-# Evaluate using best/EMA checkpoint with 4-view dihedral TTA and Markdown summary export
-python backend/evaluate.py --use-ema --tta-mode dihedral --k-values 1 5 10 --export-md saved_model/evaluation_report.md
+# Evaluate using EMA checkpoint with dihedral TTA, query-expansion rerank, 95% bootstrap CIs, and Markdown export
+python backend/evaluate.py --use-ema --tta-mode dihedral --rerank --bootstrap 500 --k-values 1 5 10 --export-md saved_model/evaluation_report.md
 ```
 
 **Evaluated Metrics & Diagnostics:**
@@ -159,6 +161,7 @@ python backend/evaluate.py --use-ema --tta-mode dihedral --k-values 1 5 10 --exp
 - **Mean Average Precision (mAP)**: Average precision score for cross-modal rankings.
 - **Median Rank (MedR)**: The median position of the target image across the entire archive.
 - **Test-Time Augmentation (`--tta`, `--tta-mode flip|dihedral`)**: Averages L2-normalized embeddings across 2-view flip or 4-view dihedral transformations.
+- **Query-Expansion Reranking & Bootstrap CIs (`--rerank`, `--bootstrap`)**: Evaluates top-$M$ softmax neighbor query expansion (`--rerank-top-m`, `--rerank-alpha`), reports bidirectional `symmetry_gap_r1`, and computes vectorized 95% bootstrap confidence intervals (`confidence_intervals`).
 - **Pairwise AUROC & Separability Diagnostics**: Computes `positive_mean_cosine`, `negative_mean_cosine`, `contrastive_margin`, `pairwise_auroc`, and Wang-Isola uniformity.
 - **Hardest-Query Diagnostics**: Exports the top-5 lowest-ranked queries (`hardest_queries`) to `evaluation_report.json` for failure analysis.
 
@@ -186,13 +189,15 @@ python backend/test_retrieval.py --refresh-cache
 
 | Flag | Default | Description |
 |---|---|---|
-| `--query` | First SAR file | SAR image filename to use as the query |
-| `--k` | `5` | Number of top optical matches to return |
-| `--limit` | `2000` (CPU) / all (GPU) | Maximum number of optical images to index |
-| `--refresh-cache` | `false` | Force recomputation of optical embeddings |
+| `--query` | First archive file | Query image filename (`sar` or `optical` depending on `--direction`) |
+| `--direction` | `sar_to_optical` | Cross-modal search direction (`sar_to_optical` or `optical_to_sar`) |
+| `--k` | `5` | Number of top gallery matches to return |
+| `--limit` | `2000` (CPU) / all (GPU) | Maximum number of gallery images to index |
+| `--refresh-cache` | `false` | Force recomputation of gallery embeddings |
 | `--tta` / `--tta-mode` | `false` / `flip` | Enable `flip` or `dihedral` TTA query encoding |
-| `--use-best` / `--use-ema` | `false` | Load validation best or EMA shadow checkpoints |
-| `--min-score` / `--json-out` | `None` | Filter by cosine threshold or export JSON timings |
+| `--rerank` | `false` | Apply softmax neighbor query-expansion re-ranking (`--rerank-top-m`, `--rerank-alpha`) |
+| `--use-best` / `--use-ema` / `--use-torchscript` | `false` | Load validation best, EMA shadow, or traced `.ts` checkpoints |
+| `--min-score` / `--json-out` | `None` | Filter by cosine threshold or export JSON timings & `true_rank` |
 
 Results are displayed with match scores and visualised using `matplotlib`.
 
