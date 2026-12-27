@@ -4,6 +4,7 @@ import json
 import math
 import os
 import random
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -357,16 +358,54 @@ def evaluate_validation(
     }
 
 
+def extract_scene_id(filename: str) -> str:
+    """Extract ROI/scene group key from SEN12MS-style filenames to prevent spatial leakage."""
+    stem = Path(filename).stem
+    stripped = re.sub(r"_p\d+$", "", stem)
+    if stripped != stem:
+        return stripped
+    if "_" in stem:
+        return stem.rsplit("_", 1)[0]
+    return stem
+
+
 def split_paired_files(
     files: list[str],
     val_split: float = 0.2,
     seed: int = 42,
+    split_strategy: str = "random",
 ) -> tuple[list[str], list[str]]:
     """Deterministically split files into train and validation sets."""
+    strategy = split_strategy.strip().lower() if split_strategy else "random"
+    if strategy not in {"random", "scene"}:
+        raise ValueError("split_strategy must be 'random' or 'scene'.")
+
     if val_split <= 0.0 or len(files) < 4:
         return list(files), []
 
     rng = random.Random(seed)
+
+    if strategy == "scene":
+        groups: dict[str, list[str]] = {}
+        for fname in sorted(files):
+            groups.setdefault(extract_scene_id(fname), []).append(fname)
+        scene_ids = list(groups.keys())
+        if len(scene_ids) >= 2:
+            rng.shuffle(scene_ids)
+            target_val = max(1, int(len(files) * val_split))
+            val_files_list: list[str] = []
+            train_files_list: list[str] = []
+            for idx, sid in enumerate(scene_ids):
+                # Keep at least 1 scene in train and 1 scene in val
+                if idx < len(scene_ids) - 1 and (
+                    len(val_files_list) == 0 or len(val_files_list) + len(groups[sid]) <= target_val
+                ):
+                    val_files_list.extend(groups[sid])
+                else:
+                    train_files_list.extend(groups[sid])
+            if val_files_list and train_files_list:
+                return sorted(train_files_list), sorted(val_files_list)
+
     shuffled = list(files)
     rng.shuffle(shuffled)
 
@@ -456,6 +495,11 @@ def train(
     hard_negative_beta: float = 0.0,
     ema_decay: float = 0.0,
     export_torchscript: bool = False,
+    grad_accum_steps: int = 1,
+    learnable_temp: bool = False,
+    weight_decay: float = 1e-4,
+    select_best_by: str = "loss",
+    split_strategy: str = "random",
 ) -> dict[str, float]:
     if epochs < 1:
         raise ValueError("epochs must be at least 1.")
@@ -483,6 +527,13 @@ def train(
         raise ValueError("hard_negative_beta must be a finite non-negative number.")
     if not math.isfinite(ema_decay) or not 0.0 <= ema_decay < 1.0:
         raise ValueError("ema_decay must be in [0.0, 1.0).")
+    if grad_accum_steps < 1:
+        raise ValueError("grad_accum_steps must be at least 1.")
+    if not math.isfinite(weight_decay) or weight_decay < 0.0:
+        raise ValueError("weight_decay must be a finite non-negative number.")
+    select_mode = select_best_by.strip().lower() if select_best_by else "loss"
+    if select_mode not in {"loss", "recall_1"}:
+        raise ValueError("select_best_by must be 'loss' or 'recall_1'.")
 
     set_random_seed(seed)
     sar_dir, optical_dir = get_data_dirs()
@@ -496,13 +547,18 @@ def train(
         available_files = available_files[:max_samples]
         print(f"Subsetting to first {max_samples} paired images")
 
-    train_files, val_files = split_paired_files(available_files, val_split=val_split, seed=seed)
+    train_files, val_files = split_paired_files(
+        available_files,
+        val_split=val_split,
+        seed=seed,
+        split_strategy=split_strategy,
+    )
 
     print(f"Using device: {DEVICE}")
-    print(f"Dataset: {len(available_files)} total ({len(train_files)} train, {len(val_files)} val)")
+    print(f"Dataset: {len(available_files)} total ({len(train_files)} train, {len(val_files)} val, split={split_strategy})")
     print(
-        f"Epochs: {epochs}, Batch size: {batch_size}, LR: {lr}, "
-        f"Temp: {temperature}, GradClip: {grad_clip}, Augment: {augment}"
+        f"Epochs: {epochs}, Batch size: {batch_size} (accum={grad_accum_steps}), LR: {lr}, "
+        f"Temp: {temperature} ({'learnable' if learnable_temp else 'fixed'}), GradClip: {grad_clip}, Augment: {augment}"
     )
 
     train_dataset = SAROpticalDataset(
@@ -541,8 +597,14 @@ def train(
         else Encoder(pretrained=pretrained, dropout=dropout)
     ).to(DEVICE)
 
-    params = list(sar_encoder.parameters()) + list(optical_encoder.parameters())
-    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
+    params: list[nn.Parameter] = list(sar_encoder.parameters()) + list(optical_encoder.parameters())
+    logit_scale: nn.Parameter | None = None
+    if learnable_temp:
+        init_scale = math.log(1.0 / temperature)
+        logit_scale = nn.Parameter(torch.tensor(init_scale, dtype=torch.float32, device=DEVICE))
+        params.append(logit_scale)
+
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
     scheduler = build_lr_scheduler(optimizer, epochs=epochs, warmup_epochs=warmup_epochs)
 
     use_amp = DEVICE.type == "cuda"
@@ -551,7 +613,7 @@ def train(
     sar_ema = ModelEMA(sar_encoder, decay=ema_decay) if ema_decay > 0.0 else None
     opt_ema = ModelEMA(optical_encoder, decay=ema_decay) if ema_decay > 0.0 else None
 
-    best_val_loss = float("inf")
+    best_score = float("inf") if select_mode == "loss" else -float("inf")
     best_metrics: dict[str, float] = {}
     history: list[dict[str, float]] = []
     epochs_without_improvement = 0
@@ -562,12 +624,14 @@ def train(
             state = _load_training_state(TRAINING_STATE_PATH)
             sar_encoder.load_state_dict(state["sar_encoder"])
             optical_encoder.load_state_dict(state["optical_encoder"])
+            if logit_scale is not None and "logit_scale" in state:
+                logit_scale.data.copy_(state["logit_scale"].to(DEVICE))
             optimizer.load_state_dict(state["optimizer"])
             scheduler.load_state_dict(state["scheduler"])
             scheduler.T_max = epochs
             scaler.load_state_dict(state["scaler"])
             start_epoch = int(state["completed_epoch"])
-            best_val_loss = float(state["best_val_loss"])
+            best_score = float(state.get("best_score", state["best_val_loss"]))
             best_metrics = state["best_metrics"]
             history = state["history"]
             epochs_without_improvement = int(state["epochs_without_improvement"])
@@ -590,53 +654,85 @@ def train(
             else:
                 print("Resume requested, but checkpoints not found. Starting from scratch.")
 
+    max_logit_scale = math.log(100.0)
+    min_logit_scale = math.log(1.0)
+    num_batches = max(1, len(train_loader))
+
     for epoch in range(start_epoch, epochs):
         epoch_started_at = time.perf_counter()
         sar_encoder.train()
         optical_encoder.train()
         total_loss = 0.0
         samples_processed = 0
+        optimizer.zero_grad(set_to_none=True)
 
         pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}")
-        for sar_imgs, optical_imgs, _ in pbar:
+        for step_idx, (sar_imgs, optical_imgs, _) in enumerate(pbar, start=1):
             sar_imgs = sar_imgs.to(DEVICE, non_blocking=PIN_MEMORY)
             optical_imgs = optical_imgs.to(DEVICE, non_blocking=PIN_MEMORY)
             samples_processed += sar_imgs.size(0)
 
-            optimizer.zero_grad(set_to_none=True)
+            eff_scale = (
+                torch.clamp(logit_scale, min_logit_scale, max_logit_scale).exp()
+                if logit_scale is not None
+                else None
+            )
+            current_temp = float(1.0 / eff_scale.detach().item()) if eff_scale is not None else temperature
+            active_temp: float | torch.Tensor = (1.0 / eff_scale) if eff_scale is not None else temperature
 
             with torch.amp.autocast(device_type=DEVICE.type, enabled=use_amp):
                 sar_embed = sar_encoder(sar_imgs)
                 optical_embed = optical_encoder(optical_imgs)
-                loss = contrastive_loss(
+                raw_loss = contrastive_loss(
                     sar_embed,
                     optical_embed,
-                    temperature=temperature,
+                    temperature=active_temp,
                     hard_negative_beta=hard_negative_beta,
                 )
 
-            scaler.scale(loss).backward()
-            if grad_clip > 0:
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
-            scaler.step(optimizer)
-            scaler.update()
+            # Scale loss for gradient accumulation so effective step magnitude stays invariant
+            is_accum_boundary = (step_idx % grad_accum_steps == 0) or (step_idx == num_batches)
+            accum_divisor = (
+                grad_accum_steps
+                if (step_idx <= num_batches - (num_batches % grad_accum_steps) or num_batches % grad_accum_steps == 0)
+                else (num_batches % grad_accum_steps)
+            )
+            scaled_loss = raw_loss / max(1, accum_divisor)
+            scaler.scale(scaled_loss).backward()
 
-            if sar_ema is not None and opt_ema is not None:
-                sar_ema.update(sar_encoder)
-                opt_ema.update(optical_encoder)
+            if is_accum_boundary:
+                if grad_clip > 0:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
 
-            total_loss += loss.item()
-            pbar.set_postfix({"train_loss": f"{loss.item():.4f}"})
+                if logit_scale is not None:
+                    with torch.no_grad():
+                        logit_scale.clamp_(min_logit_scale, max_logit_scale)
+
+                if sar_ema is not None and opt_ema is not None:
+                    sar_ema.update(sar_encoder)
+                    opt_ema.update(optical_encoder)
+
+            total_loss += raw_loss.item()
+            pbar.set_postfix({"train_loss": f"{raw_loss.item():.4f}", "temp": f"{current_temp:.4f}"})
 
         scheduler.step()
-        avg_train_loss = total_loss / max(1, len(train_loader))
+        avg_train_loss = total_loss / num_batches
         epoch_duration_sec = max(1e-6, time.perf_counter() - epoch_started_at)
         samples_per_sec = samples_processed / epoch_duration_sec
+        final_temp = (
+            float(1.0 / torch.clamp(logit_scale.detach(), min_logit_scale, max_logit_scale).exp().item())
+            if logit_scale is not None
+            else temperature
+        )
 
         epoch_record = {
             "epoch": epoch + 1,
             "train_loss": round(avg_train_loss, 4),
+            "effective_temp": round(final_temp, 5),
             "lr": round(scheduler.get_last_lr()[0], 7),
             "epoch_duration_sec": round(epoch_duration_sec, 2),
             "samples_per_sec": round(samples_per_sec, 2),
@@ -645,9 +741,16 @@ def train(
         # Validation evaluation
         if val_loader is not None:
             val_metrics = evaluate_validation(
-                sar_encoder, optical_encoder, val_loader, temperature=temperature
+                sar_encoder, optical_encoder, val_loader, temperature=final_temp
             )
             epoch_record.update(val_metrics)
+            if sar_ema is not None and opt_ema is not None:
+                ema_val = evaluate_validation(
+                    sar_ema.shadow, opt_ema.shadow, val_loader, temperature=final_temp
+                )
+                epoch_record["ema_val_loss"] = ema_val["val_loss"]
+                epoch_record["ema_val_recall_1"] = ema_val["val_recall_1"]
+                epoch_record["ema_val_recall_5"] = ema_val["val_recall_5"]
             print(
                 f"Epoch [{epoch+1}/{epochs}] Train Loss: {avg_train_loss:.4f} | "
                 f"Val Loss: {val_metrics['val_loss']:.4f} | "
@@ -656,8 +759,14 @@ def train(
             )
 
             # Best model tracking & early stopping
-            if val_metrics["val_loss"] < best_val_loss:
-                best_val_loss = val_metrics["val_loss"]
+            candidate_metric = val_metrics["val_loss"] if select_mode == "loss" else val_metrics["val_recall_1"]
+            improved = (
+                candidate_metric < best_score
+                if select_mode == "loss"
+                else candidate_metric > best_score
+            )
+            if improved:
+                best_score = candidate_metric
                 best_metrics = dict(val_metrics)
                 epochs_without_improvement = 0
                 torch.save(sar_encoder.state_dict(), SAVE_DIR / "best_sar_encoder.pth")
@@ -675,7 +784,7 @@ def train(
         if sar_ema is not None and opt_ema is not None:
             torch.save(sar_ema.state_dict(), SAVE_DIR / "ema_sar_encoder.pth")
             torch.save(opt_ema.state_dict(), SAVE_DIR / "ema_optical_encoder.pth")
-        _atomic_torch_save({
+        state_payload: dict[str, object] = {
             "format_version": 1,
             "completed_epoch": epoch + 1,
             "sar_encoder": sar_encoder.state_dict(),
@@ -683,14 +792,18 @@ def train(
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
             "scaler": scaler.state_dict(),
-            "best_val_loss": best_val_loss,
+            "best_val_loss": best_metrics.get("val_loss", float("inf")),
+            "best_score": best_score,
             "best_metrics": best_metrics,
             "history": history,
             "epochs_without_improvement": epochs_without_improvement,
             "python_rng_state": random.getstate(),
             "torch_rng_state": torch.get_rng_state(),
             "cuda_rng_states": torch.cuda.get_rng_state_all() if DEVICE.type == "cuda" else [],
-        }, TRAINING_STATE_PATH)
+        }
+        if logit_scale is not None:
+            state_payload["logit_scale"] = logit_scale.detach().cpu()
+        _atomic_torch_save(state_payload, TRAINING_STATE_PATH)
 
         if (
             early_stopping_patience is not None
@@ -706,11 +819,17 @@ def train(
         "epochs_completed": len(history),
         "epochs_configured": epochs,
         "batch_size": batch_size,
+        "grad_accum_steps": grad_accum_steps,
+        "effective_batch_size": batch_size * grad_accum_steps,
         "lr": lr,
+        "weight_decay": weight_decay,
         "temperature": temperature,
+        "learnable_temp": learnable_temp,
         "grad_clip": grad_clip,
         "hard_negative_beta": hard_negative_beta,
         "ema_decay": ema_decay,
+        "select_best_by": select_mode,
+        "split_strategy": split_strategy,
         "val_split": val_split,
         "device": DEVICE.type,
         "best_metrics": best_metrics,
@@ -753,6 +872,11 @@ if __name__ == "__main__":
     parser.add_argument("--hard-negative-beta", type=float, default=0.0, help="Hard-negative InfoNCE weighting factor (0 disables)")
     parser.add_argument("--ema-decay", type=float, default=0.0, help="Model EMA decay factor in (0, 1) (0 disables)")
     parser.add_argument("--export-torchscript", action="store_true", help="Trace and save TorchScript (.ts) artifacts after training")
+    parser.add_argument("--grad-accum-steps", type=int, default=1, help="Gradient accumulation steps for larger effective batch size")
+    parser.add_argument("--learnable-temp", action="store_true", help="Optimize clamped CLIP-style logit_scale temperature parameter")
+    parser.add_argument("--weight-decay", type=float, default=1e-4, help="AdamW weight decay")
+    parser.add_argument("--select-best-by", choices=["loss", "recall_1"], default="loss", help="Validation metric used to select best_*.pth")
+    parser.add_argument("--split-strategy", choices=["random", "scene"], default="random", help="Train/val split strategy ('scene' groups patches by ROI)")
     parser.add_argument("--resume", action="store_true", help="Resume training from saved_model checkpoints")
     args = parser.parse_args()
 
@@ -782,6 +906,10 @@ if __name__ == "__main__":
         parser.error("--hard-negative-beta must be non-negative")
     if not (0.0 <= args.ema_decay < 1.0):
         parser.error("--ema-decay must be in [0.0, 1.0)")
+    if args.grad_accum_steps < 1:
+        parser.error("--grad-accum-steps must be at least 1")
+    if args.weight_decay < 0:
+        parser.error("--weight-decay must be non-negative")
 
     train(
         epochs=args.epochs,
@@ -802,4 +930,9 @@ if __name__ == "__main__":
         hard_negative_beta=args.hard_negative_beta,
         ema_decay=args.ema_decay,
         export_torchscript=args.export_torchscript,
+        grad_accum_steps=args.grad_accum_steps,
+        learnable_temp=args.learnable_temp,
+        weight_decay=args.weight_decay,
+        select_best_by=args.select_best_by,
+        split_strategy=args.split_strategy,
     )
