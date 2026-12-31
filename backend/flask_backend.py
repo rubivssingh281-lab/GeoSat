@@ -1879,6 +1879,48 @@ def status():
     })
 
 
+def cache_status_snapshot() -> dict[str, Any]:
+    """Return structured in-memory and on-disk telemetry for embedding and LRU caches."""
+    indexes: dict[str, dict[str, Any]] = {}
+    with _CACHE_LOCK:
+        for slot_kind in ("optical", "sar"):
+            spec = _index_spec(slot_kind)
+            slot = _INDEX_CACHES[slot_kind]
+            mem_files = slot.get("files")
+            mem_embs = slot.get("embeddings")
+            cache_path: Path = spec["cache_path"]
+            meta_path: Path = spec["meta_path"]
+            disk_exists = cache_path.is_file() and spec["files_path"].is_file() and meta_path.is_file()
+            disk_count = None
+            disk_bytes = cache_path.stat().st_size if cache_path.is_file() else 0
+            if meta_path.is_file():
+                try:
+                    meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(meta_obj, dict):
+                        disk_count = meta_obj.get("count")
+                except (OSError, json.JSONDecodeError):
+                    disk_count = None
+            indexes[slot_kind] = {
+                "memory_loaded": mem_embs is not None,
+                "memory_count": len(mem_files) if mem_files is not None else 0,
+                "disk_exists": disk_exists,
+                "disk_count": disk_count,
+                "disk_size_bytes": disk_bytes,
+                "dir": slot.get(spec["dir_key"]),
+            }
+    return {
+        "device": DEVICE.type,
+        "embedding_dimension": EMBEDDING_DIM,
+        "indexes": indexes,
+        "query_cache": QUERY_CACHE.stats(),
+    }
+
+
+@app.route("/api/cache/status", methods=["GET"])
+def cache_status():
+    return jsonify(cache_status_snapshot())
+
+
 @app.route("/api/cache/warmup", methods=["GET", "POST"])
 def cache_warmup():
     try:
@@ -1950,15 +1992,25 @@ def images(kind: str):
     try:
         offset_arg = request.args.get("offset")
         limit_arg = request.args.get("limit")
+        search_q = request.args.get("q", "").strip()
+        if len(search_q) > 128 or "\x00" in search_q:
+            raise ValueError("q must be at most 128 printable characters.")
         offset = _parse_int(offset_arg, "offset", min_value=0) if offset_arg is not None else 0
         limit = _parse_int(limit_arg, "limit", min_value=1) if limit_arg is not None else None
     except ValueError as exc:
         return problem_response(400, "Bad Request", str(exc))
 
-    sliced = all_files[offset:offset + limit] if limit is not None else all_files[offset:]
+    filtered = (
+        [fname for fname in all_files if search_q.lower() in fname.lower()]
+        if search_q
+        else all_files
+    )
+    sliced = filtered[offset:offset + limit] if limit is not None else filtered[offset:]
     return jsonify({
         "kind": kind,
         "total": len(all_files),
+        "filtered_total": len(filtered),
+        "query": search_q or None,
         "files": sliced,
     })
 
