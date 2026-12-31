@@ -148,3 +148,138 @@ def test_embeddings_encode_and_rerank_endpoints(client):
     rdata = rerank_res.get_json()
     assert rdata["rerank"] is True
     assert rdata["count"] == 3
+
+
+def test_sar_disk_cache_manifest_fast_path(tmp_path, monkeypatch):
+    sar_dir = tmp_path / "sar"
+    sar_dir.mkdir()
+    for name in ("s1.png", "s2.png"):
+        Image.new("L", (32, 32), color=90).save(sar_dir / name)
+
+    monkeypatch.setattr(backend, "SAR_EMBEDDING_CACHE_PATH", tmp_path / "sar_emb.pt")
+    monkeypatch.setattr(backend, "SAR_EMBEDDING_FILES_LIST", tmp_path / "sar_files.txt")
+    monkeypatch.setattr(backend, "SAR_CACHE_METADATA_PATH", tmp_path / "sar_meta.json")
+    clear_memory_cache(kind="sar")
+
+    encoded_calls = 0
+
+    class CountingSarEncoder(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            nonlocal encoded_calls
+            encoded_calls += int(x.size(0))
+            return F.normalize(torch.ones((x.size(0), backend.EMBEDDING_DIM)), dim=1)
+
+    enc = CountingSarEncoder()
+    files1, emb1 = build_embedding_database("sar", enc, sar_dir, ["s1.png", "s2.png"])
+    assert files1 == ["s1.png", "s2.png"]
+    assert emb1.shape == (2, backend.EMBEDDING_DIM)
+    assert encoded_calls == 2
+
+    # Clear memory only; next call must hit SAR disk manifest fast-path without encoding or rewriting
+    clear_memory_cache(kind="sar")
+    encoded_calls = 0
+    monkeypatch.setattr(backend, "_atomic_save_tensor", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected disk rewrite")))
+    files2, emb2 = build_embedding_database("sar", enc, sar_dir, ["s1.png", "s2.png"])
+    assert files2 == ["s1.png", "s2.png"]
+    assert emb2.shape == (2, backend.EMBEDDING_DIM)
+    assert encoded_calls == 0
+
+
+def test_cache_status_warmup_both_and_selective_invalidation(client, tmp_path, monkeypatch):
+    from auth import UserStore
+
+    store = UserStore(tmp_path / "api_cache_auth.db")
+    store.register_user("cache_ops", "CachePass99!", role="analyst")
+    monkeypatch.setattr(backend, "USER_STORE", store)
+    token, _ = backend.TOKEN_MANAGER.issue_token("cache_ops", role="analyst", token_version=1)
+
+    clear_memory_cache(kind="all")
+    warm = client.post("/api/cache/warmup", json={"direction": "both", "limit": 10})
+    assert warm.status_code == 200
+    wdata = warm.get_json()
+    assert wdata["direction"] == "both"
+    assert wdata["optical_cached"] > 0
+    assert wdata["sar_cached"] > 0
+
+    status_res = client.get("/api/cache/status")
+    assert status_res.status_code == 200
+    sdata = status_res.get_json()
+    assert sdata["indexes"]["optical"]["memory_loaded"] is True
+    assert sdata["indexes"]["sar"]["memory_loaded"] is True
+
+    inv_sar = client.post(
+        "/api/cache/invalidate",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"kind": "sar", "disk": False},
+    )
+    assert inv_sar.status_code == 200
+    assert inv_sar.get_json()["kind"] == "sar"
+
+    after_status = client.get("/api/cache/status").get_json()
+    assert after_status["indexes"]["sar"]["memory_loaded"] is False
+    assert after_status["indexes"]["optical"]["memory_loaded"] is True
+
+
+def test_batch_rerank_and_images_search_filter(client):
+    sar_dir, _ = get_data_dirs()
+    sar_files = list_images(sar_dir)
+    assert len(sar_files) >= 1
+    query = sar_files[0]
+
+    batch_res = client.post(
+        "/api/retrieve/batch",
+        json={"queries": [query], "k": 3, "limit": 20, "rerank": True},
+    )
+    assert batch_res.status_code == 200
+    bdata = batch_res.get_json()
+    assert bdata["rerank"] is True
+    assert bdata["results"][0]["count"] == 3
+
+    prefix = query[:6]
+    filtered = client.get(f"/api/images/sar?q={prefix}&limit=5")
+    assert filtered.status_code == 200
+    fdata = filtered.get_json()
+    assert fdata["query"] == prefix
+    assert fdata["filtered_total"] >= 1
+    assert all(prefix.lower() in f.lower() for f in fdata["files"])
+
+
+def test_similarity_endpoint_ready_probe_and_prometheus(client):
+    sar_dir, optical_dir = get_data_dirs()
+    sar_file = list_images(sar_dir)[0]
+    opt_file = list_images(optical_dir)[0]
+
+    sim_res = client.post(
+        "/api/embeddings/similarity",
+        json={"sar_file": sar_file, "optical_file": opt_file, "tta": True},
+    )
+    assert sim_res.status_code == 200
+    sdata = sim_res.get_json()
+    assert -1.0 <= sdata["cosine_similarity"] <= 1.0
+    assert sdata["l2_distance"] >= 0.0
+    assert sdata["tta"] is True
+
+    bad_sim = client.post("/api/embeddings/similarity", json={"sar_file": sar_file})
+    assert bad_sim.status_code == 400
+
+    # Strict readiness returns 503 when memory cache is cleared, then 200 after warmup
+    clear_memory_cache(kind="all")
+    not_ready = client.get("/api/ready?strict=true")
+    assert not_ready.status_code == 503
+    assert "application/problem+json" in not_ready.headers.get("Content-Type", "")
+
+    base_ready = client.get("/api/ready")
+    assert base_ready.status_code == 200
+    assert base_ready.get_json()["ready"] is True
+
+    assert client.post("/api/cache/warmup", json={"direction": "optical", "limit": 10}).status_code == 200
+    strict_ready = client.get("/api/ready?strict=true")
+    assert strict_ready.status_code == 200
+
+    prom = client.get("/api/metrics/prometheus")
+    assert prom.status_code == 200
+    assert "text/plain" in prom.headers.get("Content-Type", "")
+    body = prom.get_data(as_text=True)
+    assert "geosat_queries_total" in body
+    assert "geosat_query_cache_hit_ratio" in body
+    assert 'geosat_cached_embeddings{kind="optical",tier="memory"}' in body
