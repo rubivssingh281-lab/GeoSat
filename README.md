@@ -218,16 +218,20 @@ The API runs at `http://127.0.0.1:5000` by default.
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/api/health` | Health check and device info |
+| `GET` | `/api/ready` | Readiness probe (`?strict=true` verifies warm models and memory cache, else `503`) |
 | `GET` | `/api/status` | Dataset, model, cache status, and benchmark report |
 | `GET` | `/api/metrics` | In-process query counts, LRU cache hit-rate, and latency percentiles |
+| `GET` | `/api/metrics/prometheus` | Prometheus/OpenMetrics exposition (`text/plain; version=0.0.4`) |
 | `GET` | `/api/models/info` | Model backbone, parameter counts, and checkpoint metadata |
-| `GET` | `/api/images/<kind>` | List images (`sar` or `optical`) |
+| `GET` | `/api/images/<kind>` | List images (`sar` or `optical`) with pagination and `?q=` substring search |
 | `GET` | `/api/image/<kind>/<filename>` | Serve an individual image |
 | `POST` | `/api/retrieve` | Bidirectional retrieval (`sar_to_optical` / `optical_to_sar`) with `min_score`, `tta`, `rerank`, and LRU caching |
-| `POST` | `/api/retrieve/batch` | Parallel vectorized batch retrieval with `direction`, `min_score`, and `tta` |
+| `POST` | `/api/retrieve/batch` | Parallel vectorized batch retrieval with `direction`, `min_score`, `tta`, and `rerank` |
 | `POST` | `/api/embeddings/encode` | Return 256-D L2-normalized embedding vector for a SAR or optical image |
-| `GET/POST`| `/api/cache/warmup` | Pre-load models and embeddings into memory cache |
-| `POST` | `/api/cache/invalidate` | Clear in-memory (and optional disk) embedding & LRU query caches (Auth required) |
+| `POST` | `/api/embeddings/similarity` | Direct pairwise cosine similarity & L2 distance between two images |
+| `GET` | `/api/cache/status` | In-memory & on-disk embedding index status plus LRU query cache stats |
+| `GET/POST`| `/api/cache/warmup` | Pre-load models and optical/SAR caches (`direction=optical|sar|both`, `limit`) |
+| `POST` | `/api/cache/invalidate` | Clear targeted (`kind=optical|sar|all`) memory/disk and LRU caches (Auth required) |
 | `POST` | `/api/auth/register` | Create user account and issue access + refresh token pair |
 | `POST` | `/api/auth/login` | Authenticate user credentials with brute-force lockout and issue token pair |
 | `POST` | `/api/auth/refresh` | Single-use refresh token rotation (revokes old `jti`, verifies `token_version`) |
