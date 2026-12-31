@@ -713,38 +713,43 @@ def load_models() -> tuple[Encoder, Encoder]:
 
 def _read_disk_cache_manifest(
     files: list[str],
-    optical_dir: Path,
+    target_dir: Path,
+    kind: str = "optical",
 ) -> list[str] | None:
+    spec = _index_spec(kind)
+    cache_path: Path = spec["cache_path"]
+    files_path: Path = spec["files_path"]
+    meta_path: Path = spec["meta_path"]
     if (
-        not EMBEDDING_CACHE_PATH.exists()
-        or not EMBEDDING_FILES_LIST.exists()
-        or not CACHE_METADATA_PATH.exists()
+        not cache_path.exists()
+        or not files_path.exists()
+        or not meta_path.exists()
     ):
         return None
 
     try:
         cached_files = [
-            line for line in EMBEDDING_FILES_LIST.read_text(encoding="utf-8").splitlines()
+            line for line in files_path.read_text(encoding="utf-8").splitlines()
             if line
         ]
-        metadata = json.loads(CACHE_METADATA_PATH.read_text(encoding="utf-8"))
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
 
     if not isinstance(metadata, dict) or metadata.get("count") != len(cached_files):
         return None
-    if metadata.get("optical_dir") != str(optical_dir.resolve()):
+    if metadata.get(spec["dir_key"]) != str(target_dir.resolve()):
         return None
     if metadata.get("embedding_dimension") != EMBEDDING_DIM:
         return None
 
-    file_signatures = metadata.get("optical_file_signatures")
+    file_signatures = metadata.get(spec["sigs_key"])
     if not isinstance(file_signatures, list) or len(file_signatures) != len(cached_files):
         return None
     for filename, recorded in zip(cached_files, file_signatures):
         if not isinstance(recorded, dict) or recorded.get("filename") != filename:
             return None
-        signature = _file_signature(optical_dir / filename)
+        signature = _file_signature(target_dir / filename)
         if (
             signature is None
             or recorded.get("mtime_ns") != signature[0]
@@ -752,9 +757,9 @@ def _read_disk_cache_manifest(
         ):
             return None
 
-    model_sig = _file_signature(OPTICAL_MODEL)
-    recorded_mtime = metadata.get("optical_model_mtime_ns")
-    recorded_size = metadata.get("optical_model_size")
+    model_sig = _file_signature(spec["model_path"])
+    recorded_mtime = metadata.get(spec["mtime_key"])
+    recorded_size = metadata.get(spec["size_key"])
     if model_sig is not None and recorded_mtime is not None and recorded_mtime != model_sig[0]:
         return None
     if model_sig is not None and recorded_size is not None and recorded_size != model_sig[1]:
@@ -765,8 +770,8 @@ def _read_disk_cache_manifest(
     return None
 
 
-def cache_is_valid(files: list[str], optical_dir: Path) -> bool:
-    return _read_disk_cache_manifest(files, optical_dir) is not None
+def cache_is_valid(files: list[str], target_dir: Path, kind: str = "optical") -> bool:
+    return _read_disk_cache_manifest(files, target_dir, kind=kind) is not None
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -868,10 +873,15 @@ def _is_memory_cache_loaded() -> bool:
     return _OPTICAL_CACHE["embeddings"] is not None
 
 
-def clear_memory_cache() -> None:
+def clear_memory_cache(kind: str = "all") -> None:
+    target = (kind or "all").strip().lower()
+    if target not in {"all", "optical", "sar"}:
+        raise ValueError("kind must be 'optical', 'sar', or 'all'.")
     with _CACHE_LOCK:
-        for kind, cache_slot in _INDEX_CACHES.items():
-            spec = _index_spec(kind)
+        for slot_kind, cache_slot in _INDEX_CACHES.items():
+            if target != "all" and slot_kind != target:
+                continue
+            spec = _index_spec(slot_kind)
             cache_slot[spec["dir_key"]] = None
             cache_slot["files"] = None
             cache_slot["embeddings"] = None
@@ -945,24 +955,23 @@ def build_embedding_database(
             if memory_hit is not None:
                 return memory_hit
 
-            if kind == "optical":
-                cached_files = _read_disk_cache_manifest(selected_files, target_dir)
-                if cached_files is not None:
-                    try:
-                        disk_embeddings = load_checkpoint(spec["cache_path"], map_location="cpu")
-                    except Exception:
-                        logger.warning("Failed to load cached embeddings from disk; rebuilding cache.")
-                        disk_embeddings = None
-                    if (
-                        isinstance(disk_embeddings, torch.Tensor)
-                        and disk_embeddings.ndim == 2
-                        and disk_embeddings.shape[0] == len(cached_files)
-                        and disk_embeddings.shape[1] == EMBEDDING_DIM
-                    ):
-                        device_embeddings = _set_memory_cache(
-                            target_dir, cached_files, disk_embeddings, model_sig, kind=kind
-                        )
-                        return selected_files, device_embeddings[:len(selected_files)]
+            cached_files = _read_disk_cache_manifest(selected_files, target_dir, kind=kind)
+            if cached_files is not None:
+                try:
+                    disk_embeddings = load_checkpoint(spec["cache_path"], map_location="cpu")
+                except Exception:
+                    logger.warning("Failed to load cached %s embeddings from disk; rebuilding cache.", kind)
+                    disk_embeddings = None
+                if (
+                    isinstance(disk_embeddings, torch.Tensor)
+                    and disk_embeddings.ndim == 2
+                    and disk_embeddings.shape[0] == len(cached_files)
+                    and disk_embeddings.shape[1] == EMBEDDING_DIM
+                ):
+                    device_embeddings = _set_memory_cache(
+                        target_dir, cached_files, disk_embeddings, model_sig, kind=kind
+                    )
+                    return selected_files, device_embeddings[:len(selected_files)]
 
         started_at = time.perf_counter()
         reusable_rows = {} if refresh_cache else _load_reusable_disk_rows(kind, target_dir, model_sig)
@@ -1116,6 +1125,52 @@ def encode_query_image(
     return query_name, embedding
 
 
+def _score_and_rerank_queries(
+    query_embeddings: torch.Tensor,
+    target_embeddings: torch.Tensor,
+    k: int,
+    rerank: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute vectorized top-k cosine similarities with optional softmax neighbor expansion."""
+    with torch.inference_mode():
+        target_device_embs = target_embeddings.to(device=DEVICE, dtype=query_embeddings.dtype)
+        sim_matrix = torch.matmul(query_embeddings, target_device_embs.T)
+        num_targets = target_device_embs.size(0)
+        if rerank and num_targets >= 3:
+            top_m = min(3, num_targets)
+            init_scores, init_indices = torch.topk(sim_matrix, top_m, dim=1)
+            weights = F.softmax(init_scores * 10.0, dim=1)  # (Q, top_m)
+            neighbors = target_device_embs[init_indices]  # (Q, top_m, D)
+            neighbor_vec = torch.bmm(weights.unsqueeze(1), neighbors).squeeze(1)
+            expanded_queries = F.normalize(0.7 * query_embeddings + 0.3 * neighbor_vec, dim=1)
+            sim_matrix = torch.matmul(expanded_queries, target_device_embs.T)
+        top_k = min(k, num_targets)
+        return torch.topk(sim_matrix, top_k, dim=1)
+
+
+def _format_match_rows(
+    scores: list[float],
+    indices: list[int],
+    indexed_files: list[str],
+    target_kind: str,
+    min_score: float | None = None,
+) -> list[dict[str, Any]]:
+    rows = []
+    for rank, (score, idx) in enumerate(zip(scores, indices), start=1):
+        score_val = float(score)
+        if min_score is not None and score_val < min_score:
+            continue
+        filename = indexed_files[idx]
+        rows.append({
+            "rank": rank,
+            "filename": filename,
+            "score": round(score_val, 6),
+            "match_percent": score_to_percent(score_val),
+            "image_url": f"/api/image/{target_kind}/{filename}",
+        })
+    return rows
+
+
 def retrieve_matches(
     query_file: str | None = None,
     uploaded_file: Any = None,
@@ -1173,34 +1228,19 @@ def retrieve_matches(
         refresh_cache=refresh_cache,
     )
 
-    with torch.inference_mode():
-        target_device_embs = target_embeddings.to(device=DEVICE, dtype=query_embedding.dtype)
-        similarities = torch.matmul(query_embedding, target_device_embs.T).squeeze(0)
-        if rerank and len(indexed_files) >= 3:
-            # Query-expansion re-ranking: blend query with softmax-weighted top-3 target matches
-            top_m = min(3, len(indexed_files))
-            init_scores, init_indices = torch.topk(similarities, top_m)
-            weights = F.softmax(init_scores * 10.0, dim=0).unsqueeze(0)
-            neighbor_vec = torch.matmul(weights, target_device_embs[init_indices])
-            expanded_query = F.normalize(0.7 * query_embedding + 0.3 * neighbor_vec, dim=1)
-            similarities = torch.matmul(expanded_query, target_device_embs.T).squeeze(0)
-        top_k = min(k, len(indexed_files))
-        top_scores, top_indices = torch.topk(similarities, top_k)
-
-    results = []
-    for rank, (score, idx) in enumerate(zip(top_scores.tolist(), top_indices.tolist()), start=1):
-        score_val = float(score)
-        if min_score is not None and score_val < min_score:
-            continue
-        filename = indexed_files[idx]
-        results.append({
-            "rank": rank,
-            "filename": filename,
-            "score": round(score_val, 6),
-            "match_percent": score_to_percent(score_val),
-            "image_url": f"/api/image/{target_kind}/{filename}",
-        })
-
+    top_scores, top_indices = _score_and_rerank_queries(
+        query_embedding,
+        target_embeddings,
+        k=k,
+        rerank=rerank,
+    )
+    results = _format_match_rows(
+        top_scores[0].tolist(),
+        top_indices[0].tolist(),
+        indexed_files,
+        target_kind,
+        min_score=min_score,
+    )
     return query_name, results
 
 
@@ -1212,6 +1252,7 @@ def retrieve_matches_batch(
     min_score: float | None = None,
     tta: bool = False,
     direction: str = "sar_to_optical",
+    rerank: bool = False,
 ) -> list[dict[str, Any]]:
     """Execute parallel batch cross-modal retrieval across multiple query images."""
     if not query_files:
@@ -1274,33 +1315,22 @@ def retrieve_matches_batch(
 
     batch_tensor = torch.stack(query_tensors).to(DEVICE)
     query_embeddings = _encode_sar_batch(query_encoder, batch_tensor, tta=tta)
-    with torch.inference_mode():
-        sim_matrix = torch.matmul(
-            query_embeddings,
-            target_embeddings.to(device=DEVICE, dtype=query_embeddings.dtype).T,
-        )
-        top_k = min(k, len(indexed_files))
-        top_scores, top_indices = torch.topk(sim_matrix, top_k, dim=1)
+    top_scores, top_indices = _score_and_rerank_queries(
+        query_embeddings,
+        target_embeddings,
+        k=k,
+        rerank=rerank,
+    )
 
     batch_output = []
     for row_idx, q_name in enumerate(valid_names):
-        scores = top_scores[row_idx].tolist()
-        indices = top_indices[row_idx].tolist()
-
-        row_results = []
-        for rank, (score, idx) in enumerate(zip(scores, indices), start=1):
-            score_val = float(score)
-            if min_score is not None and score_val < min_score:
-                continue
-            filename = indexed_files[idx]
-            row_results.append({
-                "rank": rank,
-                "filename": filename,
-                "score": round(score_val, 6),
-                "match_percent": score_to_percent(score_val),
-                "image_url": f"/api/image/{target_kind}/{filename}",
-            })
-
+        row_results = _format_match_rows(
+            top_scores[row_idx].tolist(),
+            top_indices[row_idx].tolist(),
+            indexed_files,
+            target_kind,
+            min_score=min_score,
+        )
         batch_output.append({
             "query": q_name,
             "count": len(row_results),
@@ -1310,23 +1340,45 @@ def retrieve_matches_batch(
     return batch_output
 
 
-def warmup_models_and_cache() -> dict[str, Any]:
-    """Pre-load encoders and optical embedding cache to eliminate cold-start latency."""
+def warmup_models_and_cache(
+    direction: str = "optical",
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Pre-load encoders and optical/SAR embedding caches to eliminate cold-start latency."""
+    target = (direction or "optical").strip().lower()
+    if target not in {"optical", "sar", "both"}:
+        raise ValueError("direction must be 'optical', 'sar', or 'both'.")
+
     started_at = time.perf_counter()
     sar_encoder, optical_encoder = load_models()
     sar_dir, optical_dir = get_data_dirs()
+    effective_limit = DEFAULT_LIMIT if limit is None else _parse_limit(limit)
 
-    cached_count = 0
-    if optical_dir is not None:
+    optical_cached = 0
+    sar_cached = 0
+    if target in {"optical", "both"} and optical_dir is not None:
         optical_files = list_images(optical_dir)
         if optical_files:
-            indexed_files, _ = build_optical_database(
-                optical_encoder,
-                optical_dir,
-                optical_files,
-                limit=DEFAULT_LIMIT,
+            indexed_opt, _ = build_embedding_database(
+                kind="optical",
+                encoder=optical_encoder,
+                target_dir=optical_dir,
+                files=optical_files,
+                limit=effective_limit,
             )
-            cached_count = len(indexed_files)
+            optical_cached = len(indexed_opt)
+
+    if target in {"sar", "both"} and sar_dir is not None:
+        sar_files = list_images(sar_dir)
+        if sar_files:
+            indexed_sar, _ = build_embedding_database(
+                kind="sar",
+                encoder=sar_encoder,
+                target_dir=sar_dir,
+                files=sar_files,
+                limit=effective_limit,
+            )
+            sar_cached = len(indexed_sar)
 
     # 1-sample warmup inference pass
     with torch.inference_mode():
@@ -1335,12 +1387,20 @@ def warmup_models_and_cache() -> dict[str, Any]:
         _ = optical_encoder(dummy_input)
 
     elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
-    logger.info("Server warmup completed in %.2f ms (%d cached images)", elapsed_ms, cached_count)
+    logger.info(
+        "Server warmup completed in %.2f ms (optical=%d, sar=%d)",
+        elapsed_ms,
+        optical_cached,
+        sar_cached,
+    )
     return {
         "status": "warm",
         "device": DEVICE.type,
+        "direction": target,
         "elapsed_ms": elapsed_ms,
-        "cached_images": cached_count,
+        "cached_images": optical_cached + sar_cached,
+        "optical_cached": optical_cached,
+        "sar_cached": sar_cached,
         "models_ready": True,
     }
 
@@ -1822,8 +1882,15 @@ def status():
 @app.route("/api/cache/warmup", methods=["GET", "POST"])
 def cache_warmup():
     try:
-        result = warmup_models_and_cache()
+        payload = request.get_json(silent=True) if request.is_json else {}
+        if payload is None:
+            payload = {}
+        direction = payload.get("direction", request.args.get("direction", "optical"))
+        limit = payload.get("limit", request.args.get("limit"))
+        result = warmup_models_and_cache(direction=direction, limit=limit)
         return jsonify(result)
+    except ValueError as exc:
+        return problem_response(400, "Bad Request", str(exc))
     except Exception as exc:
         logger.exception("Cache warmup failed")
         return problem_response(500, "Internal Server Error", str(exc))
@@ -1836,30 +1903,33 @@ def cache_invalidate():
     if payload is None:
         payload = {}
     clear_disk = False
-    if isinstance(payload, dict) and "disk" in payload:
-        try:
-            clear_disk = _parse_bool(payload["disk"], "disk")
-        except ValueError as exc:
-            return problem_response(400, "Bad Request", str(exc))
+    kind = "all"
+    if isinstance(payload, dict):
+        if "disk" in payload:
+            try:
+                clear_disk = _parse_bool(payload["disk"], "disk")
+            except ValueError as exc:
+                return problem_response(400, "Bad Request", str(exc))
+        if "kind" in payload and payload["kind"] is not None:
+            kind = str(payload["kind"]).strip().lower()
+            if kind not in {"all", "optical", "sar"}:
+                return problem_response(400, "Bad Request", "kind must be 'optical', 'sar', or 'all'.")
 
-    clear_memory_cache()
+    clear_memory_cache(kind=kind)
     disk_removed = False
     if clear_disk:
+        target_kinds = ("optical", "sar") if kind == "all" else (kind,)
         with _CACHE_LOCK:
-            for artifact in (
-                EMBEDDING_CACHE_PATH,
-                EMBEDDING_FILES_LIST,
-                CACHE_METADATA_PATH,
-                SAR_EMBEDDING_CACHE_PATH,
-                SAR_EMBEDDING_FILES_LIST,
-                SAR_CACHE_METADATA_PATH,
-            ):
-                if artifact.exists():
-                    artifact.unlink()
-                    disk_removed = True
+            for k_name in target_kinds:
+                spec = _index_spec(k_name)
+                for artifact in (spec["cache_path"], spec["files_path"], spec["meta_path"]):
+                    if artifact.exists():
+                        artifact.unlink()
+                        disk_removed = True
 
     return jsonify({
         "status": "invalidated",
+        "kind": kind,
         "memory_cleared": True,
         "disk_cleared": disk_removed,
         "cache_loaded_in_memory": _is_memory_cache_loaded(),
@@ -2184,6 +2254,7 @@ def retrieve_batch():
             min_score=min_score,
             tta=tta,
             direction=direction,
+            rerank=rerank,
         )
     except (TypeError, ValueError) as exc:
         _record_query_result(success=False)
@@ -2204,6 +2275,7 @@ def retrieve_batch():
         "direction": direction,
         "results": batch_results,
         "tta": tta,
+        "rerank": rerank,
         "database_connected": True,
         "latency_ms": latency_ms,
     })
