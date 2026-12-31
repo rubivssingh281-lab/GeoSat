@@ -2170,6 +2170,19 @@ def retrieve():
     })
 
 
+def _resolve_encoder_bundle(kind: str) -> tuple[Encoder, Path, str, Any]:
+    clean_kind = str(kind or "").strip().lower()
+    if clean_kind not in {"sar", "optical"}:
+        raise ValueError("kind must be 'sar' or 'optical'.")
+    sar_dir, optical_dir = get_data_dirs()
+    if sar_dir is None or optical_dir is None:
+        raise FileNotFoundError("Dataset directories not found.")
+    sar_encoder, optical_encoder = load_models()
+    if clean_kind == "sar":
+        return sar_encoder, sar_dir, "L", TRANSFORM_SAR
+    return optical_encoder, optical_dir, "RGB", TRANSFORM_OPTICAL
+
+
 @app.route("/api/embeddings/encode", methods=["POST", "OPTIONS"])
 def encode_embedding_endpoint():
     if request.method == "OPTIONS":
@@ -2210,18 +2223,9 @@ def encode_embedding_endpoint():
     except (TypeError, ValueError) as exc:
         return problem_response(400, "Bad Request", str(exc))
 
-    sar_dir, optical_dir = get_data_dirs()
-    if sar_dir is None or optical_dir is None:
-        return problem_response(404, "Not Found", "Dataset directories not found.")
-
     started_at = time.perf_counter()
     try:
-        sar_encoder, optical_encoder = load_models()
-        if kind == "sar":
-            encoder, q_dir, mode, transform = sar_encoder, sar_dir, "L", TRANSFORM_SAR
-        else:
-            encoder, q_dir, mode, transform = optical_encoder, optical_dir, "RGB", TRANSFORM_OPTICAL
-
+        encoder, q_dir, mode, transform = _resolve_encoder_bundle(kind)
         query_name, emb = encode_query_image(
             encoder,
             q_dir,
@@ -2248,6 +2252,74 @@ def encode_embedding_endpoint():
         "l2_norm": round(float(torch.norm(vec).item()), 6),
         "tta": tta,
         "embedding": [round(float(v), 6) for v in vec.tolist()],
+        "latency_ms": latency_ms,
+    })
+
+
+@app.route("/api/embeddings/similarity", methods=["POST", "OPTIONS"])
+def embedding_similarity_endpoint():
+    if request.method == "OPTIONS":
+        return jsonify({"status": "ok"})
+
+    allowed, retry_after = RATE_LIMITER.is_allowed()
+    if not allowed:
+        resp = problem_response(
+            429,
+            "Too Many Requests",
+            "Too many requests. Please slow down.",
+            retry_after=retry_after,
+        )
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+
+    try:
+        if not request.is_json:
+            raise ValueError("Request body must be JSON.")
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            raise ValueError("JSON request body must be an object.")
+
+        source_kind = str(payload.get("source_kind", "sar")).strip().lower()
+        target_kind = str(payload.get("target_kind", "optical")).strip().lower()
+        source_file = payload.get("source_file") or payload.get("sar_file")
+        target_file = payload.get("target_file") or payload.get("optical_file")
+        if not isinstance(source_file, str) or not source_file.strip():
+            raise ValueError("Provide source_file (or sar_file).")
+        if not isinstance(target_file, str) or not target_file.strip():
+            raise ValueError("Provide target_file (or optical_file).")
+        tta = _parse_bool(payload.get("tta", False), "tta")
+    except (TypeError, ValueError) as exc:
+        return problem_response(400, "Bad Request", str(exc))
+
+    started_at = time.perf_counter()
+    try:
+        enc_a, dir_a, mode_a, tfm_a = _resolve_encoder_bundle(source_kind)
+        enc_b, dir_b, mode_b, tfm_b = _resolve_encoder_bundle(target_kind)
+        name_a, emb_a = encode_query_image(
+            enc_a, dir_a, query_file=source_file.strip(), tta=tta, pil_mode=mode_a, transform=tfm_a
+        )
+        name_b, emb_b = encode_query_image(
+            enc_b, dir_b, query_file=target_file.strip(), tta=tta, pil_mode=mode_b, transform=tfm_b
+        )
+        with torch.inference_mode():
+            cosine_sim = float(torch.matmul(emb_a, emb_b.T).item())
+            l2_dist = float(torch.norm(emb_a - emb_b, p=2).item())
+    except (TypeError, ValueError) as exc:
+        return problem_response(400, "Bad Request", str(exc))
+    except FileNotFoundError as exc:
+        return problem_response(404, "Not Found", str(exc))
+    except Exception:
+        logger.exception("Pairwise similarity computation failed")
+        return problem_response(500, "Internal Server Error", "Internal server error during similarity comparison.")
+
+    latency_ms = round((time.perf_counter() - started_at) * 1000, 2)
+    return jsonify({
+        "source": {"kind": source_kind, "filename": name_a},
+        "target": {"kind": target_kind, "filename": name_b},
+        "cosine_similarity": round(cosine_sim, 6),
+        "l2_distance": round(l2_dist, 6),
+        "match_percent": score_to_percent(cosine_sim),
+        "tta": tta,
         "latency_ms": latency_ms,
     })
 
