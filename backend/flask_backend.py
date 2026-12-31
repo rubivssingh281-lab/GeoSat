@@ -12,7 +12,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-from flask import Flask, g, jsonify, request, send_file
+from flask import Flask, Response, g, jsonify, request, send_file
 from PIL import Image, UnidentifiedImageError
 from torchvision import transforms
 
@@ -1416,9 +1416,95 @@ def health():
     })
 
 
+@app.route("/api/ready", methods=["GET"])
+def ready():
+    strict_arg = request.args.get("strict", "false")
+    try:
+        strict = _parse_bool(strict_arg, "strict")
+    except ValueError as exc:
+        return problem_response(400, "Bad Request", str(exc))
+
+    sar_dir, optical_dir = get_data_dirs()
+    checks = {
+        "dataset_found": sar_dir is not None and optical_dir is not None,
+        "models_checkpoints_present": SAR_MODEL.exists() and OPTICAL_MODEL.exists(),
+        "models_loaded": SAR_ENCODER is not None and OPTICAL_ENCODER is not None,
+        "cache_loaded_in_memory": _is_memory_cache_loaded(),
+    }
+    is_ready = checks["dataset_found"] and checks["models_checkpoints_present"]
+    if strict:
+        is_ready = is_ready and checks["models_loaded"] and checks["cache_loaded_in_memory"]
+
+    if not is_ready:
+        return problem_response(
+            503,
+            "Service Unavailable",
+            "GeoSat backend is not ready to serve traffic.",
+            ready=False,
+            strict=strict,
+            checks=checks,
+        )
+
+    return jsonify({
+        "status": "ready",
+        "ready": True,
+        "strict": strict,
+        "device": DEVICE.type,
+        "checks": checks,
+    })
+
+
 @app.route("/api/metrics", methods=["GET"])
 def metrics():
     return jsonify(metrics_snapshot())
+
+
+@app.route("/api/metrics/prometheus", methods=["GET"])
+def metrics_prometheus():
+    snap = metrics_snapshot()
+    cache_snap = cache_status_snapshot()
+    qcache = snap["query_cache"]
+
+    lines = [
+        "# HELP geosat_queries_total Total retrieval queries handled by the API.",
+        "# TYPE geosat_queries_total counter",
+        f"geosat_queries_total {snap['total_queries']}",
+        "# HELP geosat_queries_failed_total Total failed or rejected retrieval queries.",
+        "# TYPE geosat_queries_failed_total counter",
+        f"geosat_queries_failed_total {snap['failed_queries']}",
+        "# HELP geosat_rate_limited_queries_total Total retrieval queries blocked by rate limiter.",
+        "# TYPE geosat_rate_limited_queries_total counter",
+        f"geosat_rate_limited_queries_total {snap['rate_limited_queries']}",
+        "# HELP geosat_batch_queries_total Total batch retrieval requests executed.",
+        "# TYPE geosat_batch_queries_total counter",
+        f"geosat_batch_queries_total {snap['batch_queries']}",
+        "# HELP geosat_query_cache_hits_total Total LRU query cache hits.",
+        "# TYPE geosat_query_cache_hits_total counter",
+        f"geosat_query_cache_hits_total {qcache['hits']}",
+        "# HELP geosat_query_cache_misses_total Total LRU query cache misses.",
+        "# TYPE geosat_query_cache_misses_total counter",
+        f"geosat_query_cache_misses_total {qcache['misses']}",
+        "# HELP geosat_query_cache_hit_ratio LRU query cache hit percentage (0-100).",
+        "# TYPE geosat_query_cache_hit_ratio gauge",
+        f"geosat_query_cache_hit_ratio {qcache['hit_rate_percent']}",
+        "# HELP geosat_latency_ms Recent retrieval request latency quantiles in milliseconds.",
+        "# TYPE geosat_latency_ms gauge",
+        f'geosat_latency_ms{{quantile="0.5"}} {snap["p50_latency_ms"] or 0.0}',
+        f'geosat_latency_ms{{quantile="0.95"}} {snap["p95_latency_ms"] or 0.0}',
+        f'geosat_latency_ms{{quantile="0.99"}} {snap["p99_latency_ms"] or 0.0}',
+        "# HELP geosat_cached_embeddings Number of cached archive embeddings by modality and tier.",
+        "# TYPE geosat_cached_embeddings gauge",
+    ]
+    for kind in ("optical", "sar"):
+        info = cache_snap["indexes"][kind]
+        lines.append(f'geosat_cached_embeddings{{kind="{kind}",tier="memory"}} {info["memory_count"] or 0}')
+        lines.append(f'geosat_cached_embeddings{{kind="{kind}",tier="disk"}} {info["disk_count"] or 0}')
+    lines.extend([
+        "# HELP geosat_uptime_seconds Process uptime in seconds.",
+        "# TYPE geosat_uptime_seconds gauge",
+        f"geosat_uptime_seconds {snap['uptime_seconds']}",
+    ])
+    return Response("\n".join(lines) + "\n", mimetype="text/plain; version=0.0.4; charset=utf-8")
 
 
 @app.route("/api/auth/register", methods=["POST", "OPTIONS"])
